@@ -27,6 +27,7 @@ from homeassistant.components.light import (
 )
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Event, State, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.util import dt as dt_util
 
@@ -200,7 +201,9 @@ class MotionController:
                 orphans.append((eid, self.held.pop(eid)["prev"]))
         jobs = [self._give_back(eid, prev) for eid, prev in orphans]
         for zone in self.zones.values():
-            if not zone.active:
+            if zone.settings["permanent"] and self._usable(zone):
+                zone.active = True
+            elif not zone.active:
                 if self._moving(zone):
                     jobs += self._begin(zone)
             elif not self._usable(zone):
@@ -258,6 +261,13 @@ class MotionController:
             return True
         return lux is None or lux < zone.settings["lux_max"]
 
+    def is_permanent(self, eid: str) -> bool:
+        """Ob für die Lampe Dauerlicht gilt."""
+        return any(
+            zone.settings["permanent"] and eid in zone.lamps
+            for zone in self.zones.values()
+        )
+
     def starts_of(self, zone: Zone) -> dict[str, str]:
         """Eigene oder gemeinsame Zeitfenster."""
         return zone.settings["starts"] or self.config["starts"]
@@ -283,7 +293,12 @@ class MotionController:
                 # Auch merken, wenn es zu hell oder der Melder abgeschaltet ist
                 zone.last_motion = dt_util.utcnow().isoformat()
                 jobs += self._begin(zone)
-            elif zone.active and zone.until is None and not self._moving(zone):
+            elif (
+                zone.active
+                and zone.until is None
+                and not zone.settings["permanent"]
+                and not self._moving(zone)
+            ):
                 # Leuchtdauer ist schon abgelaufen, nur die Bewegung hielt noch
                 jobs += self._end(zone)
         self._schedule(jobs)
@@ -326,6 +341,8 @@ class MotionController:
 
     def _begin(self, zone: Zone) -> list[Any]:
         """Bewegung beginnt."""
+        if zone.settings["permanent"]:
+            return []
         if not self._usable(zone) or self._blocked(zone):
             return []
         if zone.active:
@@ -342,6 +359,9 @@ class MotionController:
             state = self.hass.states.get(eid)
             if state is None or state.state == STATE_UNAVAILABLE:
                 continue
+            if self.is_permanent(eid):
+                # Dauerlicht eines anderen Melders hat Vorrang
+                continue
             hold = self.held.get(eid)
             if not self.manager.is_lit(eid):
                 self._hold(eid, zone, None)
@@ -354,6 +374,41 @@ class MotionController:
                 self._hold(eid, zone, capture(state))
             else:
                 continue
+            jobs.append(self._light_up(eid, zone))
+        return jobs
+
+    def _set_permanent(self, zone: Zone, on: bool) -> list[Any]:
+        """Dauerlicht mit dem Licht der aktuellen Tageszeit ein- oder ausschalten."""
+        if zone.settings["permanent"] == on:
+            return []
+        if not on:
+            zone.settings["permanent"] = False
+            slot = self.slot_of(zone)
+            if (
+                self._moving(zone)
+                and self._usable(zone)
+                and not self._blocked(zone)
+                and zone.settings["slots"][slot]["enabled"]
+            ):
+                # Es ist noch jemand da: ohne Flackern normal weiterlaufen
+                self._arm(zone, slot)
+                return []
+            return self._end(zone)
+        if not self._usable(zone):
+            raise HomeAssistantError(f"„{zone.name}“ ist ausgeschaltet")
+        zone.settings["permanent"] = True
+        self._cancel(zone)
+        zone.slot, zone.active = self.slot_of(zone), True
+        jobs = []
+        for eid in zone.lamps:
+            state = self.hass.states.get(eid)
+            if state is None or state.state == STATE_UNAVAILABLE:
+                continue
+            if not self.manager.is_lit(eid):
+                self._hold(eid, zone, None)
+            else:
+                hold = self.held.get(eid)
+                self._hold(eid, zone, hold["prev"] if hold else capture(state))
             jobs.append(self._light_up(eid, zone))
         return jobs
 
@@ -435,7 +490,10 @@ class MotionController:
     def schedule_on(self, eid: str, light: dict[str, Any]) -> bool:
         """Zeitplan will einschalten. True: später, nach der Bewegung."""
         hold = self.held.get(eid)
-        if hold and any(self.zones[z].settings["adjust"] for z in hold["zones"]):
+        if hold and any(
+            self.zones[z].settings["adjust"] or self.zones[z].settings["permanent"]
+            for z in hold["zones"]
+        ):
             hold["prev"] = light
             return True
         self.release(eid)
@@ -463,14 +521,21 @@ class MotionController:
     async def async_update_zone(self, zone_id: str, changes: dict[str, Any]) -> None:
         """Einstellungen eines Melders ändern."""
         zone = self.zones[zone_id]
-        zone.settings.update(deepcopy(changes))
+        changes = deepcopy(changes)
+        permanent = changes.pop("permanent", None)
+        zone.settings.update(changes)
         await self._refresh([zone], relight="slots" in changes)
+        if permanent is not None:
+            await self._run(self._set_permanent(zone, permanent))
 
     async def _refresh(self, zones: Iterable[Zone], *, relight: bool) -> None:
         jobs: list[Any] = []
         for zone in zones:
-            if zone.active and not self._usable(zone):
-                jobs += self._end(zone)
+            if not self._usable(zone):
+                # Ausschalten beendet auch das Dauerlicht
+                zone.settings["permanent"] = False
+                if zone.active:
+                    jobs += self._end(zone)
             elif zone.active and relight:
                 # Leuchtet es gerade, ist die neue Einstellung sofort zu sehen.
                 jobs += [

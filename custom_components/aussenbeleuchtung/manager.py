@@ -77,6 +77,7 @@ from .schedule import (
     is_on,
     next_change,
     resolve_slot,
+    uses_alt,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -112,6 +113,7 @@ class LightingManager:
         self._lamp_locks: dict[str, asyncio.Lock] = {}
         # Lampen, die gerade weich ausgehen, und bis wann
         self._fading: dict[str, datetime] = {}
+        self._sun_cache: dict[tuple[str, date], datetime | None] = {}
         self.motion = MotionController(self)
         self._listeners: set[Callable[[], None]] = set()
         self._unsub: list[Callable[[], None]] = []
@@ -174,7 +176,9 @@ class LightingManager:
             )
         # Standort oder Zeitzone geändert: Sonnenzeiten neu berechnen
         self._unsub.append(
-            self.hass.bus.async_listen(EVENT_CORE_CONFIG_UPDATE, self._refresh)
+            self.hass.bus.async_listen(
+                EVENT_CORE_CONFIG_UPDATE, self._location_changed
+            )
         )
         self._unsub.append(async_at_started(self.hass, self._on_started))
 
@@ -222,6 +226,11 @@ class LightingManager:
     def _refresh(self, _event: Event | datetime | None = None) -> None:
         if self._started:
             self.entry.async_create_task(self.hass, self.async_evaluate())
+
+    @callback
+    def _location_changed(self, _event: Event) -> None:
+        self._sun_cache.clear()
+        self._refresh()
 
     @callback
     def _target_changed(self, event: Event) -> None:
@@ -280,7 +289,12 @@ class LightingManager:
     # ------------------------------------------------------------ Berechnung
 
     def _sun(self, event: str, day: date) -> datetime | None:
-        return get_astral_event_date(self.hass, event, day)
+        key = (event, day)
+        if key not in self._sun_cache:
+            if len(self._sun_cache) > 60:
+                self._sun_cache.clear()
+            self._sun_cache[key] = get_astral_event_date(self.hass, event, day)
+        return self._sun_cache[key]
 
     def _schedule_of(self, group: str, eid: str) -> dict[str, Any]:
         circuit = self.circuits[eid]
@@ -297,17 +311,20 @@ class LightingManager:
     def _windows(self, group: str, eid: str, today: date) -> list[Window]:
         if self._is_disabled(group, eid):
             return []
+        return self._windows_of(group, self._schedule_of(group, eid), today)
+
+    def _windows_of(
+        self, group: str, schedule: dict[str, Any], today: date
+    ) -> list[Window]:
+        """Fenster von gestern bis in einer Woche, damit jeder Wochentag vorkommt."""
         season = self.groups[group].get("season")
         days = [
             day
-            for offset in (-1, 0, 1, 2)
+            for offset in range(-1, 8)
             if in_season(season, day := today + timedelta(days=offset))
         ]
         return build_windows(
-            self._schedule_of(group, eid),
-            days,
-            self._sun,
-            dt_util.get_default_time_zone(),
+            schedule, days, self._sun, dt_util.get_default_time_zone()
         )
 
     @property
@@ -654,7 +671,10 @@ class LightingManager:
 
     def _preview(self, schedule: dict[str, Any], today: date) -> dict[str, Any]:
         """Was die Einstellung heute konkret bedeutet."""
-        result = {}
+        result: dict[str, Any] = {}
+        if alt := schedule.get("alt"):
+            result["alt"] = self._preview(alt, today)
+        result["alt_today"] = uses_alt(schedule, today)
         for slot in SLOTS:
             start, end, valid = resolve_slot(
                 slot,
@@ -706,6 +726,7 @@ class LightingManager:
                         ),
                         "pending": eid in self._pending,
                         "by_motion": eid in self.motion.held,
+                        "permanent": self.motion.is_permanent(eid),
                         "next": {"at": change[0].isoformat(), "on": change[1]}
                         if change
                         else None,
@@ -734,6 +755,11 @@ class LightingManager:
                     "season": config.get("season"),
                     "paused": not in_season(config.get("season"), today),
                     "preview": self._preview(config["schedule"], today),
+                    "windows": [
+                        {"start": w.start.isoformat(), "end": w.end.isoformat()}
+                        for w in self._windows_of(group, config["schedule"], today)
+                        if w.end > day_start and w.start < day_end
+                    ],
                     "next": upcoming and {**upcoming, "at": upcoming["at"].isoformat()},
                     "circuits": circuits,
                 }

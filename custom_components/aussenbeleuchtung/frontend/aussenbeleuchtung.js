@@ -40,6 +40,19 @@
   const DAYS = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
   const two = (n) => String(n).padStart(2, "0");
   const dayText = (md) => `${Number(md.slice(3))}. ${MONTHS[Number(md.slice(0, 2)) - 1]}`;
+  const WEEK = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
+  /* [0,1,2,3,4,6] wird "Mo–Fr, So" */
+  const weekText = (days) => {
+    const runs = [];
+    for (const d of [...days].sort((x, y) => x - y)) {
+      const last = runs[runs.length - 1];
+      if (last && last[1] === d - 1) last[1] = d;
+      else runs.push([d, d]);
+    }
+    return runs
+      .map(([a, b]) => (a === b ? WEEK[a] : b - a === 1 ? `${WEEK[a]}, ${WEEK[b]}` : `${WEEK[a]}–${WEEK[b]}`))
+      .join(", ");
+  };
   const CAN_FADE = 32; // LightEntityFeature.TRANSITION
   const BLOCK_TEXT = { person: ["Zuhause", "Abwesend"], media_player: ["Spielt", "Spielt nicht"] };
   const minutes = (text) => Number(text.slice(0, 2)) * 60 + Number(text.slice(3, 5));
@@ -287,6 +300,12 @@
     .soc .dates { grid-column:1 / -1; display:grid; gap:8px; }
     .soc .dates div { display:grid; grid-template-columns:32px 76px minmax(0,1fr); gap:8px; align-items:center; font-size:14px; color:var(--muted); }
     .soc .dates select { color:var(--primary-text-color); font-size:16px; }
+    .other { margin-top:18px; padding-top:14px; border-top:1px solid var(--line); }
+    .other h4, .which { font-size:14px; font-weight:600; color:var(--accent); margin:12px 0 0; }
+    .days { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:6px; margin-top:10px; }
+    .days button { min-height:44px; border-radius:9px; text-align:center; font-size:15px;
+      background:var(--soft); color:var(--muted); }
+    .days button[aria-pressed=true] { background:var(--accent); color:var(--text-primary-color,#fff); font-weight:600; }
     .starts { display:grid; gap:8px; margin-top:12px; }
     .starts div { display:grid; grid-template-columns:12px minmax(0,1fr) 124px; gap:10px; align-items:center; }
     .starts i { width:12px; height:12px; border-radius:50%; box-shadow:0 0 0 1px var(--line); }
@@ -297,6 +316,10 @@
     .meta { display:flex; flex-wrap:wrap; gap:4px 14px; margin:2px 0 0 36px; font-size:13px; color:var(--muted); }
     .meta span { display:inline-flex; align-items:center; gap:4px; }
     .meta ha-icon { --mdc-icon-size:16px; }
+    .lasting { display:inline-flex; align-items:center; gap:8px; min-height:44px; margin:8px 0 0 36px;
+      padding:0 16px 0 12px; border-radius:22px; background:var(--soft); color:var(--muted); font-size:15px; font-weight:500; }
+    .lasting ha-icon { --mdc-icon-size:20px; }
+    .lasting[aria-pressed=true] { background:var(--lit); color:#2a1a00; }
     .meta .last { flex-basis:100%; }
     .meta .low { color:var(--error-color,#db4437); font-weight:500; }
     .part { display:grid; gap:12px; }
@@ -526,9 +549,9 @@
       return null;
     }
     _editPoint(el, edit, delay) {
-      const { scope, slot, point } = el.closest("[data-point]").dataset;
+      const { scope, slot, point, alt } = el.closest("[data-point]").dataset;
       const schedule = clone(this._scope(scope).schedule);
-      edit(schedule[slot][point]);
+      edit((alt ? schedule.alt : schedule)[slot][point]);
       this._save(scope, { schedule }, delay);
     }
     _onClick(ev) {
@@ -552,7 +575,24 @@
         this._save(id, changes);
       } else if (act === "slot") {
         const schedule = clone(this._scope(id).schedule);
-        schedule[value].enabled = !schedule[value].enabled;
+        const slot = (el.dataset.alt ? schedule.alt : schedule)[value];
+        slot.enabled = !slot.enabled;
+        this._save(id, { schedule });
+      } else if (act === "alt") {
+        const schedule = clone(this._scope(id).schedule);
+        const { morning, evening } = schedule;
+        // Beim ersten Mal mit den bisherigen Zeiten für Sa und So beginnen
+        schedule.alt = schedule.alt
+          ? { ...schedule.alt, enabled: !schedule.alt.enabled }
+          : clone({ enabled: true, days: [5, 6], morning, evening });
+        this._save(id, { schedule });
+      } else if (act === "alt-day") {
+        const schedule = clone(this._scope(id).schedule);
+        const day = Number(value);
+        const { days } = schedule.alt;
+        schedule.alt.days = days.includes(day)
+          ? days.filter((d) => d !== day)
+          : [...days, day].sort((x, y) => x - y);
         this._save(id, { schedule });
       } else if (act === "season") {
         const { season } = this._scope(id);
@@ -757,6 +797,7 @@
       if (state.state === "unavailable") {
         return circuit.pending ? "Nicht erreichbar, wird nachgeholt" : "Nicht erreichbar";
       }
+      if (on && circuit.permanent) return "Dauerlicht";
       if (on && circuit.by_motion) return "Vom Bewegungsmelder an";
       if (group.mode === "off" || circuit.mode === "off") {
         return on ? "Zeitsteuerung aus, von Hand an" : "Zeitsteuerung aus";
@@ -807,13 +848,13 @@
         <button data-act="${act}" data-value="${step}" ${data} aria-label="${label} erhöhen"><ha-icon icon="mdi:plus"></ha-icon></button>
       </div>`;
     }
-    _point(scope, slot, name, config, resolved) {
+    _point(scope, slot, name, config, resolved, alt) {
       const label = `${SLOTS[slot].name} ${name === "on" ? "Ein" : "Aus"}`;
       const options = Object.entries(TYPES)
         .map(([k, v]) => `<option value="${k}" ${k === config.type ? "selected" : ""}>${v}</option>`)
         .join("");
       const isTime = config.type === "time";
-      return `<div class="point" data-point="${name}" data-slot="${slot}" data-scope="${esc(scope)}">
+      return `<div class="point" data-point="${name}" data-slot="${slot}" data-scope="${esc(scope)}" ${alt ? `data-alt="1"` : ""}>
         <label>${name === "on" ? "Ein" : "Aus"}</label>
         <select data-field="type" aria-label="${label} Auslöser">${options}</select>
         ${
@@ -824,21 +865,49 @@
         ${isTime ? "" : `<small>${this._offsetText(config)}, heute ${this._clockText(resolved)}</small>`}
       </div>`;
     }
-    _slots(scope, schedule, preview) {
+    /* Zeiten samt abweichender Wochentage */
+    _times(scope, schedule, preview) {
+      const alt = schedule.alt;
+      const on = !!alt?.enabled;
+      const id = `data-id="${esc(scope)}"`;
+      const rest = on ? WEEK.map((_, i) => i).filter((i) => !alt.days.includes(i)) : [];
+      const chips = on
+        ? `<div class="days">${WEEK.map(
+            (name, i) =>
+              `<button data-act="alt-day" ${id} data-value="${i}" aria-pressed="${alt.days.includes(i)}">${name}</button>`
+          ).join("")}</div>`
+        : "";
+      const altPart = !on
+        ? ""
+        : alt.days.length
+          ? `<h4>Zeiten für ${weekText(alt.days)}</h4>${this._slots(scope, alt, preview?.alt, true)}`
+          : `<p class="tip" style="margin-top:10px">Wähle mindestens einen Tag.</p>`;
+      return `<div data-key="times">
+        ${on ? `<h4 class="which">${rest.length ? `Zeiten für ${weekText(rest)}` : "Diese Zeiten gelten an keinem Tag"}</h4>` : ""}
+        ${this._slots(scope, schedule, preview)}
+        <div class="other" data-key="other">
+          <div class="pair"><div>Andere Zeiten an bestimmten Tagen<small>${
+            on ? "Es zählt der Tag, an dem das Licht angeht." : "Zum Beispiel am Wochenende."
+          }</small></div>${this._switch("alt", on, "Andere Zeiten an bestimmten Tagen", id)}</div>
+          ${chips}${altPart}
+        </div>
+      </div>`;
+    }
+    _slots(scope, schedule, preview, alt = false) {
       return `<div class="slots">${Object.entries(SLOTS)
         .map(([slot, meta]) => {
           const config = schedule[slot];
           const view = preview?.[slot] || {};
           const points = config.enabled
-            ? this._point(scope, slot, "on", config.on, view.on) +
-              this._point(scope, slot, "off", config.off, view.off) +
+            ? this._point(scope, slot, "on", config.on, view.on, alt) +
+              this._point(scope, slot, "off", config.off, view.off, alt) +
               (preview && !view.valid
                 ? `<p class="note">Entfällt heute, weil Aus nicht nach Ein liegt.</p>`
                 : "")
             : "";
           return `<section>
             <div class="slot-head"><ha-icon icon="${meta.icon}"></ha-icon><strong>${meta.name}</strong>
-            ${this._switch("slot", config.enabled, `${meta.name} schalten`, `data-id="${esc(scope)}" data-value="${slot}"`)}</div>
+            ${this._switch("slot", config.enabled, `${meta.name} schalten`, `data-id="${esc(scope)}" data-value="${slot}" ${alt ? `data-alt="1"` : ""}`)}</div>
             ${points}
           </section>`;
         })
@@ -857,21 +926,6 @@
           return `<div><span>${meta.name}</span><em class="${none ? "none" : ""}">${text}</em></div>`;
         })
         .join("")}</div>`;
-    }
-    _sharedWindows(group) {
-      if (group.paused) return [];
-      return Object.keys(SLOTS)
-        .filter((slot) => group.schedule[slot].enabled && group.preview[slot].valid)
-        .flatMap((slot) => {
-          const { on, off } = group.preview[slot];
-          const list = [{ start: on, end: off }];
-          // Läuft das Licht über Mitternacht, gehört der Rest an den Tagesanfang.
-          if (new Date(off) > new Date(this._data.day_end)) {
-            const shift = (t) => new Date(+new Date(t) - 86400000).toISOString();
-            list.push({ start: this._data.day_start, end: shift(off) });
-          }
-          return list;
-        });
     }
     _soc(group) {
       if (!this._data.soc_entity) return "";
@@ -1021,7 +1075,7 @@
         .join("");
       const body =
         circuit.mode === "own" && circuit.schedule
-          ? this._slots(eid, circuit.schedule, circuit.preview)
+          ? this._times(eid, circuit.schedule, circuit.preview)
           : `<p class="tip">${
               circuit.mode === "off"
                 ? "Dieser Kreis wird nicht automatisch geschaltet."
@@ -1076,6 +1130,11 @@
             ? `Saisonpause bis ${dayText(group.season.start)}`
             : "Keine Schaltung geplant";
       const open = this._open.has(group.id);
+      const { alt } = group.schedule;
+      const useAlt = !!alt && group.preview.alt_today;
+      const week = alt?.enabled
+        ? weekText(WEEK.map((_, i) => i).filter((i) => alt.days.includes(i) === useAlt))
+        : "";
       const modes = [["auto", "Automatik"], ["off", "Aus"]]
         .map(
           ([k, v]) =>
@@ -1089,13 +1148,14 @@
         </div>
         ${this._all(group)}
         <div class="block">
-          ${this._bar(this._sharedWindows(group), { big: true, idle: off })}
+          ${this._bar(group.windows, { big: true, idle: off })}
           <div class="ticks"><span>0</span><span>6</span><span>12</span><span>18</span><span>24</span></div>
-          ${this._summary(group.schedule, group.preview)}
+          ${this._summary(useAlt ? group.schedule.alt : group.schedule, useAlt ? group.preview.alt : group.preview)}
+          ${week ? `<p class="tip" style="margin-top:8px">Heute gelten die Zeiten für ${week}.</p>` : ""}
           <button class="fold" data-act="open" data-id="${group.id}" aria-expanded="${open}">
             <strong>Gemeinsame Zeiten</strong><span class="hint">${open ? "Schließen" : "Ändern"}</span>
           </button>
-          ${open ? this._slots(group.id, group.schedule, group.preview) : ""}
+          ${open ? this._times(group.id, group.schedule, group.preview) : ""}
         </div>
         ${this._season(group)}
         ${this._soc(group)}
@@ -1148,6 +1208,7 @@
     }
     _zoneStatus(zone, part) {
       if (this._data.motion.mode === "off" || !zone.enabled) return "Ausgeschaltet";
+      if (zone.permanent) return "Dauerlicht, Bewegung wird ignoriert";
       const states = zone.motions.map((eid) => this._hass.states[eid]?.state).filter(Boolean);
       if (!states.length) return "Melder nicht gefunden";
       const moving = this._isMoving(zone);
@@ -1313,6 +1374,11 @@
           ${this._switch("flip", zone.enabled, `${zone.name} aktiv`, `${id} data-value="enabled"`)}
         </div>
         ${this._zoneMeta(zone)}
+        ${
+          this._data.motion.mode !== "off" && zone.enabled
+            ? `<button class="lasting" data-act="flip" ${id} data-value="permanent" aria-pressed="${zone.permanent}"><ha-icon icon="${zone.permanent ? "mdi:lightbulb-on" : "mdi:lightbulb-outline"}"></ha-icon>${zone.permanent ? "Dauerlicht an" : "Dauerlicht"}</button>`
+            : ""
+        }
         ${open ? detail : ""}
       </div>`;
     }

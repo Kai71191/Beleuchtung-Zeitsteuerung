@@ -3,6 +3,6 @@
     "number": { "soc_min": { "default": "mdi:battery-alert-variant-outline" } },
     "select": { "mode": { "default": "mdi:calendar-clock" } },
     "sensor": { "next_switch": { "default": "mdi:clock-outline" } },
-    "switch": { "all_lights": { "default": "mdi:lightbulb-group" }, "zone_enabled": { "default": "mdi:motion-sensor" }, "soc_enabled": { "default": "mdi:battery-heart-variant" } }
+    "switch": { "all_lights": { "default": "mdi:lightbulb-group" }, "zone_enabled": { "default": "mdi:motion-sensor" }, "permanent": { "default": "mdi:lightbulb-on" }, "soc_enabled": { "default": "mdi:battery-heart-variant" } }
   }
 }

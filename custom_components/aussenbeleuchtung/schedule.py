@@ -64,14 +64,26 @@ def resolve_slot(
     return start, end, end > start
 
 
+def uses_alt(schedule: dict[str, Any], day: date) -> bool:
+    """Ob an diesem Wochentag die abweichenden Zeiten gelten."""
+    alt = schedule.get("alt")
+    return bool(alt and alt["enabled"] and day.weekday() in alt["days"])
+
+
+def times_of(schedule: dict[str, Any], day: date) -> dict[str, Any]:
+    """Morgens und Abends, wie sie an diesem Tag gelten."""
+    return schedule["alt"] if uses_alt(schedule, day) else schedule
+
+
 def build_windows(
     schedule: dict[str, Any], days: Iterable[date], sun: SunFunc, tz: tzinfo
 ) -> list[Window]:
     """Alle gültigen Fenster der angegebenen Tage."""
     windows = []
     for day in days:
+        times = times_of(schedule, day)
         for slot in SLOTS:
-            config = schedule[slot]
+            config = times[slot]
             if not config["enabled"]:
                 continue
             start, end, valid = resolve_slot(slot, config, day, sun, tz)

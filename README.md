@@ -8,7 +8,7 @@ Zeitsteuerung für Lampen und Saisonbeleuchtung, dazu Licht über Bewegungsmelde
 - **Bewegung:** Licht bei Bewegung, abhängig von Lux und vier Tageszeiten
 - Helligkeit und Lichtfarbe je Lampe
 - Morgens dunkel lassen, wenn der Batteriespeicher zu leer ist
-- Zeitraum für die Saisonbeleuchtung, Sperre für Bewegungsmelder, weiches Dimmen (alles zunächst aus)
+- Andere Zeiten an bestimmten Wochentagen, Zeitraum für die Saisonbeleuchtung, Sperre für Bewegungsmelder, weiches Dimmen (alles zunächst aus)
 
 Benötigt Home Assistant 2026.10 oder neuer.
 
@@ -58,6 +58,14 @@ bereich: alle   # oder aussen_bewegung, beide (Lampen Zeit und Saison), aussen (
 - Der Akku wird einmal beim morgendlichen Einschalten geprüft. Ist der Ladestand unbekannt, geht das Licht an.
 - Verpasste Schaltungen (Neustart, Lampe nicht erreichbar) werden nachgeholt.
 
+## Wochentage
+
+Unter „Gemeinsame Zeiten“ oder bei einem Kreis mit eigenen Zeiten „Andere Zeiten an bestimmten Tagen“ einschalten, Tage wählen (Vorgabe Sa und So) und deren Zeiten einstellen. An den übrigen Tagen gelten die normalen Zeiten.
+
+- Soll es an diesen Tagen dunkel bleiben, dort Morgens und Abends ausschalten.
+- Es zählt der Tag, an dem das Licht angeht. Freitagabend bis 01:00 läuft also nach den Zeiten für Freitag.
+- Die Wochentage gelten für die Zeitpläne, nicht für die Bewegungsmelder.
+
 ## Zeitraum für die Saisonbeleuchtung
 
 „Nur in diesem Zeitraum“ im Bereich Saisonbeleuchtung einschalten und Von und Bis wählen (Vorgabe 1. November bis 31. Januar). Der letzte Tag zählt mit, der Zeitraum gilt jedes Jahr. Außerhalb schaltet der Zeitplan nichts ein, „Alle Lampen“ und Schalten von Hand gehen weiterhin.
@@ -86,6 +94,12 @@ Eingestellt wird im Register „Bewegung“:
 - Ist die Leuchtdauer abgelaufen und wird noch Bewegung erkannt, bleibt das Licht an und geht erst mit dem Ende der Bewegung aus.
 - 0 Minuten: Das Licht geht aus, sobald keine Bewegung mehr erkannt wird.
 - „Leuchtende Lampen anpassen“: Lampen, die schon an sind, wechseln auf das Licht des Melders und danach zurück.
+
+**Dauerlicht:** Der Knopf am Melder schaltet dessen Lampen mit dem Licht der aktuellen Tageszeit ein und lässt sie an. Bewegung, Lux und Sperre spielen dann keine Rolle.
+
+- Beim Ausschalten kehren die Lampen zum Zustand davor zurück. Will der Zeitplan sie gerade an haben, bleiben sie an. Wird noch Bewegung erkannt, läuft die Leuchtdauer normal weiter.
+- Es bleibt an, bis es ausgeschaltet wird, auch nach einem Neustart. Den Melder oder die Bewegungssteuerung auszuschalten beendet es ebenfalls.
+- Als Entität für Taster: `switch.<melder>_dauerlicht`.
 
 Weitere Sensoren und Sperre (beides optional, über das Zahnrad am Melder):
 
@@ -125,7 +139,7 @@ Bis Version 1.4.1 hieß die Integration „Außenbeleuchtung“. Ordner, Kartent
 
 Alle Lampen, Betriebsart (`auto`/`off`), nächste Schaltung und, falls ein Ladestand-Sensor gewählt ist, Akku-Bedingung und Mindest-Ladestand.
 
-Bewegungsmelder: Betriebsart für alle und „Licht bei Bewegung“ je Melder.
+Bewegungsmelder: Betriebsart für alle sowie „Licht bei Bewegung“ und „Dauerlicht“ je Melder.
 
 ## Tests
 

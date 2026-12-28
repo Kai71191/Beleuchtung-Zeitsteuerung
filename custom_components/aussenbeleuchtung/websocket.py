@@ -206,6 +206,7 @@ async def ws_update_motion(
             vol.Coerce(int), vol.Range(min=1, max=100000)
         ),
         vol.Optional("adjust"): bool,
+        vol.Optional("permanent"): bool,
         vol.Optional("block_when"): vol.In(["on", "off"]),
         vol.Optional("starts"): vol.Any(None, STARTS_SCHEMA),
         vol.Optional("slots"): DAY_SLOTS_SCHEMA,

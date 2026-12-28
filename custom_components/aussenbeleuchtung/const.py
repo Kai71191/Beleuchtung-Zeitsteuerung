@@ -9,7 +9,7 @@ import voluptuous as vol
 
 DOMAIN: Final = "aussenbeleuchtung"
 SIGNAL_UPDATE: Final = f"{DOMAIN}_update"
-VERSION: Final = "1.7.0"
+VERSION: Final = "1.8.0"
 
 # Sichtbarer Name. Die Kennung DOMAIN bleibt, an ihr hängen Einstellungen,
 # Entitäten und Dashboard-Karten.
@@ -76,7 +76,19 @@ SLOT_SCHEMA = vol.Schema(
     }
 )
 SCHEDULE_SCHEMA = vol.Schema(
-    {vol.Required(MORNING): SLOT_SCHEMA, vol.Required(EVENING): SLOT_SCHEMA}
+    {
+        vol.Required(MORNING): SLOT_SCHEMA,
+        vol.Required(EVENING): SLOT_SCHEMA,
+        # Andere Zeiten an bestimmten Wochentagen (0 = Montag)
+        vol.Optional("alt"): {
+            vol.Required("enabled"): bool,
+            vol.Required("days"): vol.All(
+                [vol.All(int, vol.Range(min=0, max=6))], vol.Unique()
+            ),
+            vol.Required(MORNING): SLOT_SCHEMA,
+            vol.Required(EVENING): SLOT_SCHEMA,
+        },
+    }
 )
 
 # Licht beim Einschalten; None heißt "wie zuletzt"
@@ -176,6 +188,8 @@ def default_zone() -> dict[str, Any]:
         "starts": None,
         # Sperre gilt, wenn die gewählte Entität an ("on") oder aus ("off") ist
         "block_when": "on",
+        # Dauerlicht: Lampen bleiben an, Bewegung wird ignoriert
+        "permanent": False,
         "slots": {
             slot: {
                 "enabled": True,

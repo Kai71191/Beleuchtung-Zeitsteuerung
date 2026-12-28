@@ -11,7 +11,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
 
 from .entity import LightingEntity, MotionEntity
-from .manager import LightingConfigEntry
+from .manager import LightingConfigEntry, LightingManager
 
 
 async def async_setup_entry(
@@ -27,7 +27,11 @@ async def async_setup_entry(
     )
     for zone_id in manager.motion.zones:
         async_add_entities(
-            [ZoneSwitch(manager, "zone_enabled", zone_id)], config_subentry_id=zone_id
+            [
+                ZoneSwitch(manager, "zone_enabled", "enabled", zone_id),
+                ZoneSwitch(manager, "permanent", "permanent", zone_id),
+            ],
+            config_subentry_id=zone_id,
         )
     if manager.soc_entity:
         async_add_entities(
@@ -95,17 +99,24 @@ class SocSwitch(LightingEntity, SwitchEntity):
 
 
 class ZoneSwitch(MotionEntity, SwitchEntity):
-    """Einen Bewegungsmelder aktivieren oder stilllegen."""
+    """Bewegungsmelder aktivieren oder sein Dauerlicht schalten."""
+
+    def __init__(
+        self, manager: LightingManager, key: str, setting: str, zone_id: str
+    ) -> None:
+        """Initialisieren."""
+        super().__init__(manager, key, zone_id)
+        self._setting = setting
 
     @property
     def is_on(self) -> bool:
-        """Ob der Melder Licht schalten darf."""
-        return self.motion.zones[self.zone_id].settings["enabled"]
+        """Aktuelle Einstellung."""
+        return self.motion.zones[self.zone_id].settings[self._setting]
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Melder aktivieren."""
-        await self.motion.async_update_zone(self.zone_id, {"enabled": True})
+        """Einschalten."""
+        await self.motion.async_update_zone(self.zone_id, {self._setting: True})
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        """Melder stilllegen."""
-        await self.motion.async_update_zone(self.zone_id, {"enabled": False})
+        """Ausschalten."""
+        await self.motion.async_update_zone(self.zone_id, {self._setting: False})
