@@ -9,7 +9,7 @@ import voluptuous as vol
 
 DOMAIN: Final = "aussenbeleuchtung"
 SIGNAL_UPDATE: Final = f"{DOMAIN}_update"
-VERSION: Final = "1.8.0"
+VERSION: Final = "1.9.0"
 
 # Sichtbarer Name. Die Kennung DOMAIN bleibt, an ihr hängen Einstellungen,
 # Entitäten und Dashboard-Karten.
@@ -169,6 +169,8 @@ def default_motion() -> dict[str, Any]:
             "night": "22:00",
         },
         "fade": {"enabled": False, "on": 1, "off": 5},
+        # Dauerlicht endet nach so vielen Stunden, 0 = nie
+        "permanent_hours": 3,
     }
 
 
@@ -190,6 +192,7 @@ def default_zone() -> dict[str, Any]:
         "block_when": "on",
         # Dauerlicht: Lampen bleiben an, Bewegung wird ignoriert
         "permanent": False,
+        "permanent_since": None,
         "slots": {
             slot: {
                 "enabled": True,

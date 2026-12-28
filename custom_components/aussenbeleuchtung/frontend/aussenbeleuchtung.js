@@ -602,6 +602,9 @@
         this._save(id, { fade: { ...fade, enabled: !fade.enabled } });
       } else if (act === "fade-step") {
         this._setFade(id, part, this._scope(id).fade[part] + Number(value), SAVE_DELAY);
+      } else if (act === "hours-step") {
+        const hours = clamp(this._data.motion.permanent_hours + Number(value), 0, 24);
+        this._save("motion", { permanent_hours: hours }, SAVE_DELAY);
       } else if (act === "block-when") {
         this._save(id, { block_when: value });
       } else if (act === "soc") {
@@ -733,6 +736,11 @@
         else day = Number(el.value);
         season[part] = `${two(month)}-${two(Math.min(day, DAYS[month - 1]))}`;
         this._save(id, { season });
+      } else if (field === "hours") {
+        const hours = Math.round(Number(el.value));
+        if (el.value !== "" && Number.isFinite(hours)) {
+          this._save("motion", { permanent_hours: clamp(hours, 0, 24) });
+        }
       } else if (field === "fade") {
         if (el.value !== "") this._setFade(id, part, Math.round(Number(el.value)), 0);
       } else if (field === "soc") {
@@ -1208,7 +1216,11 @@
     }
     _zoneStatus(zone, part) {
       if (this._data.motion.mode === "off" || !zone.enabled) return "Ausgeschaltet";
-      if (zone.permanent) return "Dauerlicht, Bewegung wird ignoriert";
+      if (zone.permanent) {
+        return zone.permanent_until
+          ? `Dauerlicht bis ${this._when(zone.permanent_until)}`
+          : "Dauerlicht, bis du es ausschaltest";
+      }
       const states = zone.motions.map((eid) => this._hass.states[eid]?.state).filter(Boolean);
       if (!states.length) return "Melder nicht gefunden";
       const moving = this._isMoving(zone);
@@ -1414,6 +1426,12 @@
           ${open ? this._starts("motion", motion.starts, motion.windows) : ""}
         </div>
         ${this._fade("motion", motion.fade, [...new Set(motion.zones.flatMap((z) => z.lamps))], () => true)}
+        <div class="soc" data-key="hours">
+          <div class="txt">Dauerlicht endet nach (Stunden)<span>${
+            motion.permanent_hours ? "Ab dem Einschalten." : "Bei 0 bleibt es an, bis du es ausschaltest."
+          }</span></div>
+          ${this._stepper("hours-step", "hours", motion.permanent_hours, 1, "Dauerlicht Stunden")}
+        </div>
         <div class="list" data-key="list">${motion.zones.map((z) => this._zoneRow(z)).join("")}</div>
       </section>`;
     }

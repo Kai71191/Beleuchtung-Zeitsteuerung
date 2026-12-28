@@ -79,6 +79,7 @@ class Zone:
     # Letzte erkannte Bewegung (ISO, UTC), übersteht Neustarts
     last_motion: str | None = None
     cancel: Callable[[], None] | None = None
+    cancel_permanent: Callable[[], None] | None = None
 
 
 def ordered_starts(starts: dict[str, str]) -> list[tuple[time, str]]:
@@ -203,6 +204,10 @@ class MotionController:
         for zone in self.zones.values():
             if zone.settings["permanent"] and self._usable(zone):
                 zone.active = True
+                if not zone.settings["permanent_since"]:
+                    # Vor Version 1.9.0 eingeschaltet: Zeit läuft ab jetzt
+                    zone.settings["permanent_since"] = dt_util.utcnow().isoformat()
+                self._arm_permanent(zone)
             elif not zone.active:
                 if self._moving(zone):
                     jobs += self._begin(zone)
@@ -222,6 +227,9 @@ class MotionController:
         self._unsub.clear()
         for zone in self.zones.values():
             self._cancel(zone)
+            if zone.cancel_permanent:
+                zone.cancel_permanent()
+                zone.cancel_permanent = None
 
     # ------------------------------------------------------------- Bewertung
 
@@ -383,6 +391,7 @@ class MotionController:
             return []
         if not on:
             zone.settings["permanent"] = False
+            self._arm_permanent(zone)
             slot = self.slot_of(zone)
             if (
                 self._moving(zone)
@@ -397,6 +406,8 @@ class MotionController:
         if not self._usable(zone):
             raise HomeAssistantError(f"„{zone.name}“ ist ausgeschaltet")
         zone.settings["permanent"] = True
+        zone.settings["permanent_since"] = dt_util.utcnow().isoformat()
+        self._arm_permanent(zone)
         self._cancel(zone)
         zone.slot, zone.active = self.slot_of(zone), True
         jobs = []
@@ -411,6 +422,29 @@ class MotionController:
                 self._hold(eid, zone, hold["prev"] if hold else capture(state))
             jobs.append(self._light_up(eid, zone))
         return jobs
+
+    def _permanent_until(self, zone: Zone) -> datetime | None:
+        """Wann das Dauerlicht von selbst endet."""
+        hours, since = self.config["permanent_hours"], zone.settings["permanent_since"]
+        if not zone.settings["permanent"] or not hours or not since:
+            return None
+        return datetime.fromisoformat(since) + timedelta(hours=hours)
+
+    def _arm_permanent(self, zone: Zone) -> None:
+        """Ende des Dauerlichts vormerken; Vergangenes endet sofort."""
+        if zone.cancel_permanent:
+            zone.cancel_permanent()
+            zone.cancel_permanent = None
+        if not (until := self._permanent_until(zone)):
+            return
+
+        @callback
+        def finished(_now: datetime) -> None:
+            zone.cancel_permanent = None
+            self._schedule(self._set_permanent(zone, False))
+
+        left = max((until - dt_util.utcnow()).total_seconds(), 0)
+        zone.cancel_permanent = async_call_later(self.hass, left, finished)
 
     def _arm(self, zone: Zone, slot: str) -> None:
         """Leuchtdauer des Zeitfensters starten."""
@@ -516,6 +550,9 @@ class MotionController:
     async def async_update(self, changes: dict[str, Any]) -> None:
         """Betriebsart oder gemeinsame Zeitfenster ändern."""
         self.config.update(deepcopy(changes))
+        if "permanent_hours" in changes:
+            for zone in self.zones.values():
+                self._arm_permanent(zone)
         await self._refresh(self.zones.values(), relight=False)
 
     async def async_update_zone(self, zone_id: str, changes: dict[str, Any]) -> None:
@@ -534,6 +571,7 @@ class MotionController:
             if not self._usable(zone):
                 # Ausschalten beendet auch das Dauerlicht
                 zone.settings["permanent"] = False
+                self._arm_permanent(zone)
                 if zone.active:
                     jobs += self._end(zone)
             elif zone.active and relight:
@@ -581,6 +619,9 @@ class MotionController:
                     "sensitivity": zone.sensitivity,
                     **zone.settings,
                     "active": zone.active,
+                    "permanent_until": until.isoformat()
+                    if (until := self._permanent_until(zone))
+                    else None,
                     "last_motion": zone.last_motion,
                     "lit": any(zone.id in h["zones"] for h in self.held.values()),
                     "until": zone.until.isoformat() if zone.until else None,

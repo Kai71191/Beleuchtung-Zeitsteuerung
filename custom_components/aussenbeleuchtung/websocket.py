@@ -182,6 +182,9 @@ async def ws_switch_group(
         vol.Optional("mode"): vol.In(GROUP_MODES),
         vol.Optional("starts"): STARTS_SCHEMA,
         vol.Optional("fade"): FADE_SCHEMA,
+        vol.Optional("permanent_hours"): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=24)
+        ),
     }
 )
 @websocket_api.async_response

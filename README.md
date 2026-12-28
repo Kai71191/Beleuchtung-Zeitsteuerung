@@ -98,7 +98,8 @@ Eingestellt wird im Register „Bewegung“:
 **Dauerlicht:** Der Knopf am Melder schaltet dessen Lampen mit dem Licht der aktuellen Tageszeit ein und lässt sie an. Bewegung, Lux und Sperre spielen dann keine Rolle.
 
 - Beim Ausschalten kehren die Lampen zum Zustand davor zurück. Will der Zeitplan sie gerade an haben, bleiben sie an. Wird noch Bewegung erkannt, läuft die Leuchtdauer normal weiter.
-- Es bleibt an, bis es ausgeschaltet wird, auch nach einem Neustart. Den Melder oder die Bewegungssteuerung auszuschalten beendet es ebenfalls.
+- Es endet nach 3 Stunden von selbst. Die Dauer ist im Register „Bewegung“ einstellbar und gilt für alle Melder, bei 0 bleibt es an, bis es ausgeschaltet wird. Ein Neustart verlängert die Zeit nicht.
+- Den Melder oder die Bewegungssteuerung auszuschalten beendet es ebenfalls.
 - Als Entität für Taster: `switch.<melder>_dauerlicht`.
 
 Weitere Sensoren und Sperre (beides optional, über das Zahnrad am Melder):
