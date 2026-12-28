@@ -1,0 +1,660 @@
+"""Herzstück: hält die Einstellungen und schaltet die Lichtkreise.
+
+Geschaltet wird nur, wenn sich der Soll-Zustand eines Kreises ändert. Wer
+zwischendurch von Hand schaltet, wird also bis zum nächsten Schaltpunkt nicht
+überstimmt. Der zuletzt geschaltete Soll-Zustand wird gespeichert; nach einem
+Neustart wird ein verpasster Schaltpunkt deshalb nachgeholt.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Iterable, Mapping
+from copy import deepcopy
+from datetime import date, datetime, timedelta
+import logging
+import math
+from typing import Any
+
+from homeassistant.components.light import (
+    ATTR_BRIGHTNESS_PCT,
+    ATTR_COLOR_TEMP_KELVIN,
+    ATTR_MAX_COLOR_TEMP_KELVIN,
+    ATTR_MIN_COLOR_TEMP_KELVIN,
+    ATTR_RGB_COLOR,
+    ATTR_SUPPORTED_COLOR_MODES,
+    ColorMode,
+    brightness_supported,
+    color_supported,
+)
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import (
+    ATTR_ENTITY_ID,
+    EVENT_CORE_CONFIG_UPDATE,
+    SERVICE_TURN_OFF,
+    SERVICE_TURN_ON,
+    STATE_ON,
+    STATE_UNAVAILABLE,
+)
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_entity_registry_updated_event,
+    async_track_point_in_utc_time,
+    async_track_state_change_event,
+)
+from homeassistant.helpers.start import async_at_started
+from homeassistant.helpers.storage import Store
+from homeassistant.helpers.sun import get_astral_event_date
+from homeassistant.util import dt as dt_util
+
+from .const import (
+    CIRCUIT_OFF,
+    CIRCUIT_OWN,
+    CONF_SOC_ENTITY,
+    DOMAIN,
+    GROUP_NAMES,
+    GROUPS,
+    MODE_AUTO,
+    MODE_OFF,
+    MORNING,
+    SLOTS,
+    default_circuit,
+    default_group,
+)
+from .motion import MotionController
+from .schedule import Window, build_windows, is_on, next_change, resolve_slot
+
+_LOGGER = logging.getLogger(__name__)
+
+SAVE_DELAY = 2
+RETRY_DELAY = 60
+
+type LightingConfigEntry = ConfigEntry[LightingManager]
+
+
+class LightingManager:
+    """Verwaltet Außen- und Saisonbeleuchtung."""
+
+    def __init__(self, hass: HomeAssistant, entry: LightingConfigEntry) -> None:
+        """Initialisieren."""
+        self.hass = hass
+        self.entry = entry
+        self.soc_entity: str | None = entry.options.get(CONF_SOC_ENTITY) or None
+        self.members: dict[str, list[str]] = {
+            group: list(entry.options.get(group, [])) for group in GROUPS
+        }
+        self.groups: dict[str, dict[str, Any]] = {}
+        self.circuits: dict[str, dict[str, Any]] = {}
+        # Zuletzt geschalteter Soll-Zustand je Kreis
+        self._applied: dict[str, bool] = {}
+        # Akku-Entscheidung je Kreis: {"day": ISO-Datum, "blocked": bool}
+        self._soc: dict[str, dict[str, Any]] = {}
+        self._pending: set[str] = set()
+        self._force_off: set[str] = set()
+        self._store: Store[dict[str, Any]] = Store(hass, 1, DOMAIN)
+        self._lock = asyncio.Lock()
+        self._lamp_locks: dict[str, asyncio.Lock] = {}
+        self.motion = MotionController(self)
+        self._listeners: set[Callable[[], None]] = set()
+        self._unsub: list[Callable[[], None]] = []
+        self._unsub_timer: Callable[[], None] | None = None
+        self._unsub_retry: Callable[[], None] | None = None
+        self._started = False
+
+    # ---------------------------------------------------------------- Aufbau
+
+    @property
+    def active_groups(self) -> list[str]:
+        """Bereiche, denen mindestens ein Kreis zugeordnet ist."""
+        return [group for group in GROUPS if self.members[group]]
+
+    @property
+    def entity_ids(self) -> list[str]:
+        """Alle geschalteten Entitäten."""
+        return [eid for group in GROUPS for eid in self.members[group]]
+
+    async def async_setup(self) -> None:
+        """Gespeicherte Einstellungen laden und Überwachung starten."""
+        data = await self._store.async_load() or {}
+        stored_groups = data.get("groups", {})
+        for group in GROUPS:
+            self.groups[group] = default_group(group) | stored_groups.get(group, {})
+        self.circuits = data.get("circuits", {})
+        self._applied = data.get("applied", {})
+        self._soc = data.get("soc", {})
+        self.motion.load(data.get("motion", {}))
+        # Entfernte Kreise behalten ihre Zeiten, nicht aber den Schaltzustand.
+        known = set(self.entity_ids)
+        self._applied = {k: v for k, v in self._applied.items() if k in known}
+        self._soc = {k: v for k, v in self._soc.items() if k in known}
+        for eid in known:
+            self.circuits[eid] = default_circuit() | self.circuits.get(eid, {})
+
+        if self.entity_ids:
+            self._unsub.append(
+                async_track_state_change_event(
+                    self.hass, self.entity_ids, self._target_changed
+                )
+            )
+        tracked = set(self.entity_ids)
+        if self.soc_entity:
+            tracked.add(self.soc_entity)
+        for sub in self.entry.subentries.values():
+            for value in sub.data.values():
+                tracked.update(value if isinstance(value, list) else [value])
+        if tracked:
+            self._unsub.append(
+                async_track_entity_registry_updated_event(
+                    self.hass, tracked, self._registry_updated
+                )
+            )
+        if self.soc_entity:
+            self._unsub.append(
+                async_track_state_change_event(
+                    self.hass, self.soc_entity, self._soc_changed
+                )
+            )
+        # Standort oder Zeitzone geändert: Sonnenzeiten neu berechnen
+        self._unsub.append(
+            self.hass.bus.async_listen(EVENT_CORE_CONFIG_UPDATE, self._refresh)
+        )
+        self._unsub.append(async_at_started(self.hass, self._on_started))
+
+    async def async_unload(self) -> None:
+        """Überwachung beenden und Stand sichern."""
+        self.motion.stop()
+        self._started = False
+        for unsub in self._unsub:
+            unsub()
+        self._unsub.clear()
+        self._cancel_timers()
+        # Einen laufenden Schaltvorgang noch zu Ende führen
+        async with self._lock:
+            await self._store.async_save(self._data_to_save())
+
+    def _cancel_timers(self) -> None:
+        for name in ("_unsub_timer", "_unsub_retry"):
+            if unsub := getattr(self, name):
+                unsub()
+                setattr(self, name, None)
+
+    @callback
+    def _data_to_save(self) -> dict[str, Any]:
+        return {
+            "groups": self.groups,
+            "circuits": self.circuits,
+            "applied": self._applied,
+            "soc": self._soc,
+            "motion": self.motion.data(),
+        }
+
+    @callback
+    def save(self) -> None:
+        """Stand verzögert sichern."""
+        self._store.async_delay_save(self._data_to_save, SAVE_DELAY)
+
+    # ------------------------------------------------------------ Ereignisse
+
+    async def _on_started(self, _hass: HomeAssistant) -> None:
+        self._started = True
+        await self.motion.async_start()
+        await self.async_evaluate()
+
+    @callback
+    def _refresh(self, _event: Event | datetime | None = None) -> None:
+        if self._started:
+            self.entry.async_create_task(self.hass, self.async_evaluate())
+
+    @callback
+    def _target_changed(self, event: Event) -> None:
+        state = event.data["new_state"]
+        if (
+            event.data["entity_id"] in self._pending
+            and state is not None
+            and state.state != STATE_UNAVAILABLE
+        ):
+            self._refresh()
+
+    @callback
+    def _soc_changed(self, event: Event) -> None:
+        old, new = event.data["old_state"], event.data["new_state"]
+        if (old and old.state) != (new and new.state):
+            self._refresh()
+
+    @callback
+    def _registry_updated(self, event: Event) -> None:
+        """Entität wurde in Home Assistant umbenannt: Zuordnung mitnehmen."""
+        old = event.data.get("old_entity_id")
+        new = event.data["entity_id"]
+        if event.data["action"] != "update" or not old or old == new:
+            return
+        for store in (self.circuits, self._applied, self._soc, self.motion.held):
+            if old in store:
+                store[new] = store.pop(old)
+
+        def renamed(data: Mapping[str, Any]) -> dict[str, Any]:
+            return {
+                key: [new if eid == old else eid for eid in value]
+                if isinstance(value, list)
+                else (new if value == old else value)
+                for key, value in data.items()
+            }
+
+        # Jede Änderung lädt die Integration über den Update-Listener neu.
+        entries = self.hass.config_entries
+        entries.async_update_entry(self.entry, options=renamed(self.entry.options))
+        for sub in list(self.entry.subentries.values()):
+            entries.async_update_subentry(self.entry, sub, data=renamed(sub.data))
+
+    @callback
+    def async_add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Bei jeder Änderung benachrichtigen."""
+        self._listeners.add(listener)
+        return lambda: self._listeners.discard(listener)
+
+    @callback
+    def notify(self) -> None:
+        """Oberfläche und Entitäten aktualisieren."""
+        for listener in list(self._listeners):
+            listener()
+
+    # ------------------------------------------------------------ Berechnung
+
+    def _sun(self, event: str, day: date) -> datetime | None:
+        return get_astral_event_date(self.hass, event, day)
+
+    def _schedule_of(self, group: str, eid: str) -> dict[str, Any]:
+        circuit = self.circuits[eid]
+        if circuit["mode"] == CIRCUIT_OWN and circuit["schedule"]:
+            return circuit["schedule"]
+        return self.groups[group]["schedule"]
+
+    def _is_disabled(self, group: str, eid: str) -> bool:
+        return (
+            self.groups[group]["mode"] == MODE_OFF
+            or self.circuits[eid]["mode"] == CIRCUIT_OFF
+        )
+
+    def _windows(self, group: str, eid: str, today: date) -> list[Window]:
+        if self._is_disabled(group, eid):
+            return []
+        days = [today + timedelta(days=offset) for offset in (-1, 0, 1, 2)]
+        return build_windows(
+            self._schedule_of(group, eid),
+            days,
+            self._sun,
+            dt_util.get_default_time_zone(),
+        )
+
+    @property
+    def soc_value(self) -> float | None:
+        """Aktueller Ladestand oder None, wenn unbekannt."""
+        return self.number_of(self.soc_entity) if self.soc_entity else None
+
+    def number_of(self, entity_id: str) -> float | None:
+        """Messwert einer Entität oder None, wenn unbekannt."""
+        if not (state := self.hass.states.get(entity_id)):
+            return None
+        try:
+            value = float(state.state)
+        except ValueError:
+            return None
+        return value if math.isfinite(value) else None
+
+    def _uses_soc(self, group: str) -> bool:
+        return bool(self.soc_entity) and self.groups[group]["soc_enabled"]
+
+    def _decide_soc(
+        self, group: str, eid: str, windows: list[Window], now: datetime
+    ) -> None:
+        """Beim Beginn des Morgenfensters einmalig über den Akku entscheiden."""
+        if not self._uses_soc(group):
+            self._soc.pop(eid, None)
+            return
+        for window in windows:
+            if window.slot != MORNING or not window.contains(now):
+                continue
+            day = window.day.isoformat()
+            if self._soc.get(eid, {}).get("day") == day:
+                return
+            if (soc := self.soc_value) is not None:
+                self._soc[eid] = {
+                    "day": day,
+                    "blocked": soc < self.groups[group]["soc_min"],
+                }
+            return
+
+    def _blocked_day(self, eid: str) -> date | None:
+        decision = self._soc.get(eid)
+        if decision and decision["blocked"]:
+            return date.fromisoformat(decision["day"])
+        return None
+
+    # --------------------------------------------------------------- Schalten
+
+    async def async_evaluate(self) -> None:
+        """Soll-Zustände berechnen, Änderungen schalten, Wecker neu stellen."""
+        async with self._lock:
+            if not self._started:
+                return
+            now = dt_util.utcnow()
+            today = dt_util.as_local(now).date()
+            jobs: list[tuple[str, bool]] = []
+            edges: list[datetime] = []
+            for group in GROUPS:
+                for eid in self.members[group]:
+                    windows = self._windows(group, eid, today)
+                    self._decide_soc(group, eid, windows, now)
+                    want = is_on(windows, now, self._blocked_day(eid))
+                    edges += [
+                        t for w in windows for t in (w.start, w.end) if t > now
+                    ]
+                    if want:
+                        self._force_off.discard(eid)
+                    if self._applied.get(eid) == want and eid not in self._force_off:
+                        self._pending.discard(eid)
+                    elif (
+                        not want
+                        and eid not in self._applied
+                        and eid not in self._force_off
+                    ):
+                        # Neu angelegter Kreis: nichts ungefragt ausschalten
+                        self._applied[eid] = False
+                    else:
+                        jobs.append((eid, want))
+            self._arm_timer(now, edges)
+            if jobs:
+                await asyncio.gather(*(self._switch(eid, on) for eid, on in jobs))
+            self._arm_retry()
+            self.save()
+        self.notify()
+
+    async def _switch(self, eid: str, turn_on: bool) -> None:
+        state = self.hass.states.get(eid)
+        if state is None or state.state == STATE_UNAVAILABLE:
+            self._mark_pending(eid, "nicht erreichbar")
+            return
+        forced = eid in self._force_off
+        light = self.light_data(eid) if turn_on else {}
+        try:
+            if turn_on:
+                waits = self.motion.schedule_on(eid, light)
+            elif forced:
+                self.motion.release(eid)
+                waits = False
+            else:
+                waits = await self.motion.schedule_off(eid)
+            if not waits:
+                await self.call(eid, turn_on, light)
+        except Exception as err:  # noqa: BLE001 - ein Kreis darf andere nicht stoppen
+            self._mark_pending(eid, str(err) or type(err).__name__)
+            return
+        self._applied[eid] = turn_on
+        self._pending.discard(eid)
+        self._force_off.discard(eid)
+
+    async def call(self, eid: str, turn_on: bool, light: dict[str, Any]) -> None:
+        """Lampe schalten. Befehle an dieselbe Lampe bleiben in Reihenfolge."""
+        async with self._lamp_locks.setdefault(eid, asyncio.Lock()):
+            await self.hass.services.async_call(
+                "light" if light else "homeassistant",
+                SERVICE_TURN_ON if turn_on else SERVICE_TURN_OFF,
+                {ATTR_ENTITY_ID: eid, **light},
+                blocking=True,
+            )
+
+    async def _by_hand(self, eid: str, turn_on: bool) -> None:
+        self.motion.release(eid)
+        await self.call(eid, turn_on, self.light_data(eid) if turn_on else {})
+
+    def light_data(
+        self, eid: str, light: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Helligkeit und Farbe, soweit die Lampe sie unterstützt."""
+        state = self.hass.states.get(eid)
+        if state is None or not eid.startswith("light."):
+            return {}
+        light = light or self.circuits[eid]["light"]
+        modes = state.attributes.get(ATTR_SUPPORTED_COLOR_MODES) or []
+        data: dict[str, Any] = {}
+        if light["brightness"] is not None and brightness_supported(modes):
+            data[ATTR_BRIGHTNESS_PCT] = light["brightness"]
+        if not (color := light["color"]):
+            return data
+        if color["type"] == "temp" and ColorMode.COLOR_TEMP in modes:
+            low = state.attributes.get(ATTR_MIN_COLOR_TEMP_KELVIN) or 1000
+            high = state.attributes.get(ATTR_MAX_COLOR_TEMP_KELVIN) or 12000
+            data[ATTR_COLOR_TEMP_KELVIN] = max(low, min(high, color["kelvin"]))
+        elif color["type"] == "rgb" and color_supported(modes):
+            data[ATTR_RGB_COLOR] = color["rgb"]
+        return data
+
+    async def async_manual(self, eid: str, turn_on: bool) -> None:
+        """Von Hand schalten. Der Zeitplan bleibt davon unberührt."""
+        await self._by_hand(eid, turn_on)
+        self.save()
+        self.notify()
+
+    async def async_manual_group(self, group: str, turn_on: bool) -> None:
+        """Alle Lampen eines Bereichs von Hand schalten.
+
+        Lampen, die schon leuchten, behalten beim Einschalten ihr Licht.
+        """
+        targets = [
+            eid
+            for eid in self.members[group]
+            if (state := self.hass.states.get(eid))
+            and state.state != STATE_UNAVAILABLE
+            and not (turn_on and state.state == STATE_ON)
+        ]
+        results = await asyncio.gather(
+            *(self._by_hand(eid, turn_on) for eid in targets), return_exceptions=True
+        )
+        self.save()
+        self.notify()
+        failed = [
+            eid
+            for eid, result in zip(targets, results, strict=True)
+            if isinstance(result, Exception)
+        ]
+        if failed:
+            raise HomeAssistantError(f"Nicht geschaltet: {', '.join(failed)}")
+
+    def _mark_pending(self, eid: str, reason: str) -> None:
+        if eid not in self._pending:
+            _LOGGER.warning("%s nicht geschaltet, wird nachgeholt: %s", eid, reason)
+        self._pending.add(eid)
+
+    def _arm_timer(self, now: datetime, edges: Iterable[datetime]) -> None:
+        if self._unsub_timer:
+            self._unsub_timer()
+        midnight = dt_util.as_utc(
+            dt_util.start_of_local_day(dt_util.as_local(now).date() + timedelta(days=1))
+        )
+        self._unsub_timer = async_track_point_in_utc_time(
+            self.hass, self._timer_fired, min([midnight, *edges])
+        )
+
+    @callback
+    def _timer_fired(self, _now: datetime) -> None:
+        self._unsub_timer = None
+        self._refresh()
+
+    def _arm_retry(self) -> None:
+        if self._unsub_retry:
+            self._unsub_retry()
+            self._unsub_retry = None
+        if self._pending:
+            self._unsub_retry = async_call_later(
+                self.hass, RETRY_DELAY, self._retry_fired
+            )
+
+    @callback
+    def _retry_fired(self, _now: datetime) -> None:
+        self._unsub_retry = None
+        self._refresh()
+
+    # ---------------------------------------------------------- Einstellungen
+
+    async def async_update_group(self, group: str, changes: dict[str, Any]) -> None:
+        """Einstellungen eines Bereichs ändern."""
+        config = self.groups[group]
+        config.update(deepcopy(changes))
+        if changes.keys() & {"soc_enabled", "soc_min"}:
+            for eid in self.members[group]:
+                self._soc.pop(eid, None)
+        if "mode" in changes:
+            self._set_force_off(self.members[group], changes["mode"] == MODE_OFF)
+        await self.async_evaluate()
+
+    async def async_update_circuit(self, eid: str, changes: dict[str, Any]) -> None:
+        """Einstellungen eines Kreises ändern."""
+        circuit = self.circuits[eid]
+        circuit.update(deepcopy(changes))
+        if circuit["mode"] == CIRCUIT_OWN and not circuit["schedule"]:
+            circuit["schedule"] = deepcopy(
+                self.groups[self.group_of(eid)]["schedule"]
+            )
+        if "mode" in changes:
+            self._set_force_off([eid], changes["mode"] == CIRCUIT_OFF)
+        await self.async_evaluate()
+        # Leuchtet die Lampe gerade, ist die neue Einstellung sofort zu sehen.
+        state = self.hass.states.get(eid)
+        if (
+            "light" in changes
+            and state
+            and state.state == STATE_ON
+            and eid not in self.motion.held
+        ):
+            if light := self.light_data(eid):
+                try:
+                    await self.call(eid, True, light)
+                except Exception as err:  # noqa: BLE001 - gespeichert ist es trotzdem
+                    _LOGGER.warning("%s: Licht nicht übernommen: %s", eid, err)
+
+    def _set_force_off(self, eids: Iterable[str], off: bool) -> None:
+        """Die Betriebsart Aus schaltet auch von Hand eingeschaltete Lampen aus."""
+        if off:
+            self._force_off.update(eids)
+        else:
+            self._force_off.difference_update(eids)
+
+    def group_of(self, eid: str) -> str:
+        """Bereich eines Kreises."""
+        return next(group for group in GROUPS if eid in self.members[group])
+
+    # ---------------------------------------------------------------- Ausgabe
+
+    def next_of(self, group: str) -> dict[str, Any] | None:
+        """Nächste Schaltung eines Bereichs mit den betroffenen Kreisen."""
+        now = dt_util.utcnow()
+        today = dt_util.as_local(now).date()
+        upcoming: list[tuple[datetime, bool, str]] = []
+        for eid in self.members[group]:
+            windows = self._windows(group, eid, today)
+            if change := next_change(windows, now, self._blocked_day(eid)):
+                upcoming.append((*change, eid))
+        if not upcoming:
+            return None
+        at = min(item[0] for item in upcoming)
+        return {
+            "at": at,
+            "on": [eid for when, on, eid in upcoming if when == at and on],
+            "off": [eid for when, on, eid in upcoming if when == at and not on],
+        }
+
+    def _preview(self, schedule: dict[str, Any], today: date) -> dict[str, Any]:
+        """Was die Einstellung heute konkret bedeutet."""
+        result = {}
+        for slot in SLOTS:
+            start, end, valid = resolve_slot(
+                slot,
+                schedule[slot],
+                today,
+                self._sun,
+                dt_util.get_default_time_zone(),
+            )
+            result[slot] = {
+                "on": start.isoformat() if start else None,
+                "off": end.isoformat() if end else None,
+                "valid": valid,
+            }
+        return result
+
+    def snapshot(self) -> dict[str, Any]:
+        """Kompletter Stand für die Oberfläche."""
+        now = dt_util.utcnow()
+        today = dt_util.as_local(now).date()
+        day_start = dt_util.as_utc(dt_util.start_of_local_day(today))
+        day_end = dt_util.as_utc(
+            dt_util.start_of_local_day(today + timedelta(days=1))
+        )
+        sunrise, sunset = self._sun("sunrise", today), self._sun("sunset", today)
+        groups = []
+        for group in self.active_groups:
+            config = self.groups[group]
+            circuits = []
+            for eid in self.members[group]:
+                circuit = self.circuits[eid]
+                windows = self._windows(group, eid, today)
+                blocked = self._blocked_day(eid)
+                change = next_change(windows, now, blocked)
+                own = circuit["schedule"]
+                circuits.append(
+                    {
+                        "entity_id": eid,
+                        "name": circuit["name"],
+                        "mode": circuit["mode"],
+                        "schedule": own,
+                        "light": circuit["light"],
+                        "preview": self._preview(own, today) if own else None,
+                        "desired": is_on(windows, now, blocked),
+                        "soc_blocked": any(
+                            w.contains(now)
+                            and w.slot == MORNING
+                            and w.day == blocked
+                            for w in windows
+                        ),
+                        "pending": eid in self._pending,
+                        "by_motion": eid in self.motion.held,
+                        "next": {"at": change[0].isoformat(), "on": change[1]}
+                        if change
+                        else None,
+                        "windows": [
+                            {
+                                "start": w.start.isoformat(),
+                                "end": w.end.isoformat(),
+                                "blocked": w.slot == MORNING and w.day == blocked,
+                            }
+                            for w in windows
+                            if w.end > day_start and w.start < day_end
+                        ],
+                    }
+                )
+            upcoming = self.next_of(group)
+            groups.append(
+                {
+                    "id": group,
+                    "name": GROUP_NAMES[group],
+                    "mode": config["mode"],
+                    "auto": config["mode"] == MODE_AUTO,
+                    "soc_enabled": config["soc_enabled"],
+                    "soc_min": config["soc_min"],
+                    "schedule": config["schedule"],
+                    "preview": self._preview(config["schedule"], today),
+                    "next": upcoming and {**upcoming, "at": upcoming["at"].isoformat()},
+                    "circuits": circuits,
+                }
+            )
+        return {
+            "day_start": day_start.isoformat(),
+            "day_end": day_end.isoformat(),
+            "sunrise": sunrise.isoformat() if sunrise else None,
+            "sunset": sunset.isoformat() if sunset else None,
+            "soc_entity": self.soc_entity,
+            "soc": self.soc_value,
+            "groups": groups,
+            "motion": self.motion.snapshot(),
+        }

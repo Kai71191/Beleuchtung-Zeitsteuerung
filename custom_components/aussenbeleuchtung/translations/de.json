@@ -1,0 +1,137 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Lichtkreise auswählen",
+        "description": "Wähle die Entitäten, die geschaltet werden sollen. Jede Entität ist ein Lichtkreis. Zeiten stellst du danach links im Menü unter „Beleuchtung Zeitsteuerung“ ein.",
+        "data": {
+          "aussen": "Lampen Zeit",
+          "saison": "Saisonbeleuchtung",
+          "soc_entity": "Ladestand des Batteriespeichers"
+        },
+        "data_description": {
+          "aussen": "Lampen, die ganzjährig nach Zeit schalten.",
+          "saison": "Zum Beispiel die Weihnachtsbeleuchtung.",
+          "soc_entity": "Optional. Sensor mit dem Ladestand in Prozent. Damit kann das Licht morgens bei leerem Akku ausbleiben."
+        }
+      }
+    },
+    "error": {
+      "no_lights": "Wähle mindestens eine Entität aus.",
+      "duplicate": "Eine Entität ist mehrfach ausgewählt. Jede darf nur in einem Bereich vorkommen."
+    },
+    "abort": {
+      "single_instance_allowed": "Beleuchtung Zeitsteuerung ist bereits eingerichtet."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Lichtkreise auswählen",
+        "description": "Wähle die Entitäten, die geschaltet werden sollen. Jede Entität ist ein Lichtkreis. Zeiten stellst du danach links im Menü unter „Beleuchtung Zeitsteuerung“ ein.",
+        "data": {
+          "aussen": "Lampen Zeit",
+          "saison": "Saisonbeleuchtung",
+          "soc_entity": "Ladestand des Batteriespeichers"
+        },
+        "data_description": {
+          "aussen": "Lampen, die ganzjährig nach Zeit schalten.",
+          "saison": "Zum Beispiel die Weihnachtsbeleuchtung.",
+          "soc_entity": "Optional. Sensor mit dem Ladestand in Prozent. Damit kann das Licht morgens bei leerem Akku ausbleiben."
+        }
+      }
+    },
+    "error": {
+      "no_lights": "Wähle mindestens eine Entität aus.",
+      "duplicate": "Eine Entität ist mehrfach ausgewählt. Jede darf nur in einem Bereich vorkommen."
+    }
+  },
+  "entity": {
+    "number": {
+      "soc_min": {
+        "name": "Mindest-Ladestand morgens"
+      }
+    },
+    "select": {
+      "mode": {
+        "name": "Betriebsart",
+        "state": {
+          "auto": "Automatik",
+          "off": "Aus"
+        }
+      }
+    },
+    "sensor": {
+      "next_switch": {
+        "name": "Nächste Schaltung"
+      }
+    },
+    "switch": {
+      "soc_enabled": {
+        "name": "Morgens Akku beachten"
+      },
+      "all_lights": {
+        "name": "Alle Lampen"
+      },
+      "zone_enabled": {
+        "name": "Licht bei Bewegung"
+      }
+    }
+  },
+  "config_subentries": {
+    "motion": {
+      "entry_type": "Bewegungsmelder",
+      "initiate_flow": {
+        "user": "Bewegungsmelder hinzufügen",
+        "reconfigure": "Bewegungsmelder ändern"
+      },
+      "error": {
+        "no_lights": "Wähle mindestens eine Lampe aus."
+      },
+      "abort": {
+        "reconfigure_successful": "Der Bewegungsmelder wurde geändert."
+      },
+      "step": {
+        "user": {
+          "title": "Bewegungsmelder hinzufügen",
+          "description": "Zeiten, Lux-Schwelle und Licht stellst du danach in der Ansicht „Beleuchtung Zeitsteuerung“ im Register „Bewegung“ ein.",
+          "data": {
+            "name": "Name",
+            "motion": "Bewegung",
+            "lamps": "Lampen"
+          },
+          "data_description": {
+            "motion": "Sensor, der bei Bewegung auf „erkannt“ geht.",
+            "lamps": "Eine oder mehrere Lampen, die dieser Melder schaltet."
+          }
+        },
+        "reconfigure": {
+          "title": "Bewegungsmelder ändern",
+          "description": "Zeiten, Lux-Schwelle und Licht stellst du danach in der Ansicht „Beleuchtung Zeitsteuerung“ im Register „Bewegung“ ein.",
+          "data": {
+            "name": "Name",
+            "motion": "Bewegung",
+            "lamps": "Lampen"
+          },
+          "data_description": {
+            "motion": "Sensor, der bei Bewegung auf „erkannt“ geht.",
+            "lamps": "Eine oder mehrere Lampen, die dieser Melder schaltet."
+          }
+        },
+        "sensors": {
+          "title": "Werte des Melders",
+          "description": "Gefundene Sensoren desselben Geräts sind schon eingetragen. Alle Felder sind optional.",
+          "data": {
+            "lux": "Helligkeit (Lux)",
+            "battery": "Batteriestand",
+            "sensitivity": "Bewegungsempfindlichkeit"
+          },
+          "data_description": {
+            "lux": "Nötig für die Lux-Schwelle.",
+            "sensitivity": "Lässt sich dann direkt im Register „Bewegung“ einstellen."
+          }
+        }
+      }
+    }
+  }
+}

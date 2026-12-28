@@ -1,0 +1,116 @@
+# Beleuchtung Zeitsteuerung für Home Assistant
+
+Zeitsteuerung für Lampen und Saisonbeleuchtung, dazu Licht über Bewegungsmelder. Getestet mit Home Assistant 2026.10.4.
+
+<img src="docs/vorschau.png" alt="Register Bewegung mit drei Bewegungsmeldern (Beispieldaten)" width="360">
+
+- **Lampen Zeit und Saison:** Zeiten für morgens und abends, nach Uhrzeit, Sonnenaufgang oder Sonnenuntergang, gemeinsam oder je Lichtkreis
+- **Bewegung:** Licht bei Bewegung, abhängig von Lux und vier Tageszeiten
+- Helligkeit und Lichtfarbe je Lampe
+- Morgens dunkel lassen, wenn der Batteriespeicher zu leer ist
+
+Benötigt Home Assistant 2026.10 oder neuer.
+
+## Installation
+
+### Über den Marketplace
+
+1. **Einstellungen > Marketplace** öffnen und oben rechts **Über Link hinzufügen** wählen.
+2. `https://github.com/Kai71191/Beleuchtung-Zeitsteuerung` einfügen und hinzufügen.
+3. „Beleuchtung Zeitsteuerung“ installieren und Home Assistant neu starten.
+4. **Einstellungen > Geräte & Dienste > Integration hinzufügen** öffnen und „Beleuchtung Zeitsteuerung“ auswählen.
+5. Lichtkreise und optional den Ladestand-Sensor des Batteriespeichers wählen.
+
+In Home Assistant 2026.10 heißt der Marketplace noch HACS.
+
+Wer den Ordner schon von Hand kopiert hat, führt nur die Schritte 1 bis 3 aus. Die Einstellungen bleiben erhalten.
+
+### Von Hand
+
+Den Ordner `custom_components/aussenbeleuchtung` nach `/config/custom_components/` kopieren und Home Assistant neu starten, dann weiter mit Schritt 4.
+
+### Vorhandene Automationen ablösen
+
+Schalten bisher eigene Automationen oder die Hue-App dieselben Lampen, schalte sie vorher ab. Sonst steuern beide dieselben Lampen.
+
+## Lichtkreise ändern
+
+Lichtkreise später ergänzen oder umsortieren: Integration öffnen und auf das Zahnrad tippen.
+
+## Bedienung
+
+Die Ansicht „Beleuchtung Zeitsteuerung“ erscheint in der Seitenleiste. Als Karte im Dashboard:
+
+```yaml
+type: custom:aussenbeleuchtung-card
+bereich: alle   # oder aussen_bewegung, beide (Lampen Zeit und Saison), aussen (Lampen Zeit), saison, bewegung
+```
+
+## So wird geschaltet
+
+- Jeder Kreis steht auf „Gemeinsam“, „Eigene Zeiten“ oder „Aus“.
+- Ein und Aus sind je eine Uhrzeit, der Sonnenaufgang oder der Sonnenuntergang, mit Versatz in Minuten.
+- „Aus“ schaltet die Lampen sofort aus und stoppt die Zeitsteuerung.
+- Von Hand geschaltet gilt bis zum nächsten Schaltpunkt dieses Kreises.
+- Abends darf die Aus-Zeit nach Mitternacht liegen, wenn sie vor 12 Uhr mittags ist.
+- Liegt Aus nicht nach Ein, entfällt das Fenster an dem Tag. Beispiel: 06:00 bis Sonnenaufgang im Sommer.
+- Der Akku wird einmal beim morgendlichen Einschalten geprüft. Ist der Ladestand unbekannt, geht das Licht an.
+- Verpasste Schaltungen (Neustart, Lampe nicht erreichbar) werden nachgeholt.
+
+## Bewegungsmelder
+
+Hinzufügen: Integration öffnen, „Bewegungsmelder hinzufügen“. Zuerst Name, Bewegungssensor und Lampen wählen, danach optional Lux, Batterie und Empfindlichkeit. Sensoren desselben Geräts sind schon vorausgefüllt. Ändern: Zahnrad am Melder.
+
+Eingestellt wird im Register „Bewegung“:
+
+- Vier Zeitfenster (Früh, Mittag, Abend, Nacht), gemeinsam für alle oder eigene je Melder. Jedes gilt bis zum Beginn des nächsten.
+- Je Zeitfenster: Licht an oder nicht, Leuchtdauer, Helligkeit und Lichtfarbe.
+- Lux-Schwelle: Geprüft wird nur beim Einschalten. Ist der Wert unbekannt, gilt es als dunkel.
+- Unter jedem Melder steht, wann zuletzt eine Bewegung erkannt wurde, auch wenn dabei kein Licht anging.
+- Ohne Lux-Sensor reagiert der Melder nur auf Bewegung.
+- Die Leuchtdauer (Vorgabe 3 Minuten) läuft ab der erkannten Bewegung. Jede neue Erkennung startet sie neu.
+- Ist die Leuchtdauer abgelaufen und wird noch Bewegung erkannt, bleibt das Licht an und geht erst mit dem Ende der Bewegung aus.
+- 0 Minuten: Das Licht geht aus, sobald keine Bewegung mehr erkannt wird.
+- „Leuchtende Lampen anpassen“: Lampen, die schon an sind, wechseln auf das Licht des Melders und danach zurück.
+
+Zusammen mit dem Zeitplan:
+
+- Schaltet der Zeitplan eine Lampe ein, bleibt sie nach der Bewegung an.
+- Endet der Zeitplan während einer Bewegung, bleibt das Licht an, bis Leuchtdauer und Bewegung vorbei sind.
+- „Aus“ in der Ansicht schaltet sofort aus. Die nächste Bewegung schaltet wieder ein, solange der Melder aktiv ist.
+
+## Alle Lampen
+
+Jeder Bereich hat einen Hauptschalter „Alle Lampen“. Er steht auf An, sobald mindestens eine Lampe leuchtet; Antippen schaltet dann alle aus.
+
+- Er wirkt wie Schalten von Hand: Der Zeitplan läuft weiter, am nächsten Schaltpunkt übernimmt er wieder.
+- Er schaltet auch Kreise, die auf „Aus“ stehen.
+- Als Entität (z. B. für Taster): `switch.lampen_zeit_alle_lampen` und `switch.saisonbeleuchtung_alle_lampen`. Wer vor Version 1.5.1 eingerichtet hat, behält `switch.aussenbeleuchtung_alle_lampen`.
+
+## Helligkeit und Lichtfarbe
+
+Lichtkreis antippen, Abschnitt „Licht beim Einschalten“. Er erscheint nur bei Lampen (`light.*`), die sich dimmen lassen, und zeigt nur, was die Lampe kann.
+
+- Helligkeit: „Wie zuletzt“ oder ein fester Wert in Prozent.
+- Lichtfarbe: „Wie zuletzt“, Weißton in Kelvin oder eine Farbe.
+- Die Einstellung gilt morgens und abends sowie beim Einschalten von Hand in dieser Ansicht.
+- Leuchtet die Lampe gerade, wird eine Änderung sofort sichtbar.
+
+## Update
+
+Über den Marketplace aktualisieren oder den Ordner `aussenbeleuchtung` durch den neuen ersetzen. Danach Home Assistant neu starten. Zeiten und Zuordnungen bleiben erhalten.
+
+Bis Version 1.4.1 hieß die Integration „Außenbeleuchtung“. Ordner, Kartentyp und Entitäten heißen weiterhin `aussenbeleuchtung`, damit nichts verloren geht. Den Ordner bitte nicht umbenennen.
+
+## Entitäten je Bereich
+
+Alle Lampen, Betriebsart (`auto`/`off`), nächste Schaltung und, falls ein Ladestand-Sensor gewählt ist, Akku-Bedingung und Mindest-Ladestand.
+
+Bewegungsmelder: Betriebsart für alle und „Licht bei Bewegung“ je Melder.
+
+## Tests
+
+```
+pip install pytest-homeassistant-custom-component
+pytest
+```

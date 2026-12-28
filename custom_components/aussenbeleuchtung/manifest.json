@@ -1,0 +1,24 @@
+{
+  "domain": "aussenbeleuchtung",
+  "name": "Beleuchtung Zeitsteuerung",
+  "after_dependencies": [
+    "sun"
+  ],
+  "codeowners": [
+    "@Kai71191"
+  ],
+  "config_flow": true,
+  "dependencies": [
+    "frontend",
+    "http",
+    "panel_custom",
+    "websocket_api"
+  ],
+  "documentation": "https://github.com/Kai71191/Beleuchtung-Zeitsteuerung",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/Kai71191/Beleuchtung-Zeitsteuerung/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "1.6.1"
+}

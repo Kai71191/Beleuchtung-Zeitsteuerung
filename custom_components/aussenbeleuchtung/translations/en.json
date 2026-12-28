@@ -1,0 +1,137 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Select light circuits",
+        "description": "Select the entities to control. Each entity is one circuit. Set the times afterwards in the sidebar under \"Beleuchtung Zeitsteuerung\".",
+        "data": {
+          "aussen": "Lampen Zeit",
+          "saison": "Seasonal lighting",
+          "soc_entity": "Battery state of charge"
+        },
+        "data_description": {
+          "aussen": "Circuits that run all year.",
+          "saison": "For example Christmas lights.",
+          "soc_entity": "Optional. Sensor with the state of charge in percent. Keeps the lights off in the morning when the battery is low."
+        }
+      }
+    },
+    "error": {
+      "no_lights": "Select at least one entity.",
+      "duplicate": "An entity is selected more than once. Each may only be used in one area."
+    },
+    "abort": {
+      "single_instance_allowed": "Beleuchtung Zeitsteuerung is already set up."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Select light circuits",
+        "description": "Select the entities to control. Each entity is one circuit. Set the times afterwards in the sidebar under \"Beleuchtung Zeitsteuerung\".",
+        "data": {
+          "aussen": "Lampen Zeit",
+          "saison": "Seasonal lighting",
+          "soc_entity": "Battery state of charge"
+        },
+        "data_description": {
+          "aussen": "Circuits that run all year.",
+          "saison": "For example Christmas lights.",
+          "soc_entity": "Optional. Sensor with the state of charge in percent. Keeps the lights off in the morning when the battery is low."
+        }
+      }
+    },
+    "error": {
+      "no_lights": "Select at least one entity.",
+      "duplicate": "An entity is selected more than once. Each may only be used in one area."
+    }
+  },
+  "entity": {
+    "number": {
+      "soc_min": {
+        "name": "Minimum charge in the morning"
+      }
+    },
+    "select": {
+      "mode": {
+        "name": "Mode",
+        "state": {
+          "auto": "Automatic",
+          "off": "Off"
+        }
+      }
+    },
+    "sensor": {
+      "next_switch": {
+        "name": "Next switching"
+      }
+    },
+    "switch": {
+      "soc_enabled": {
+        "name": "Check battery in the morning"
+      },
+      "all_lights": {
+        "name": "All lights"
+      },
+      "zone_enabled": {
+        "name": "Light on motion"
+      }
+    }
+  },
+  "config_subentries": {
+    "motion": {
+      "entry_type": "Motion sensor",
+      "initiate_flow": {
+        "user": "Add motion sensor",
+        "reconfigure": "Change motion sensor"
+      },
+      "error": {
+        "no_lights": "Select at least one light."
+      },
+      "abort": {
+        "reconfigure_successful": "The motion sensor was changed."
+      },
+      "step": {
+        "user": {
+          "title": "Add motion sensor",
+          "description": "Set times, lux threshold and light afterwards under \"Beleuchtung Zeitsteuerung\" on the \"Bewegung\" tab.",
+          "data": {
+            "name": "Name",
+            "motion": "Motion",
+            "lamps": "Lights"
+          },
+          "data_description": {
+            "motion": "Sensor that turns on when motion is detected.",
+            "lamps": "One or more lights controlled by this sensor."
+          }
+        },
+        "reconfigure": {
+          "title": "Change motion sensor",
+          "description": "Set times, lux threshold and light afterwards under \"Beleuchtung Zeitsteuerung\" on the \"Bewegung\" tab.",
+          "data": {
+            "name": "Name",
+            "motion": "Motion",
+            "lamps": "Lights"
+          },
+          "data_description": {
+            "motion": "Sensor that turns on when motion is detected.",
+            "lamps": "One or more lights controlled by this sensor."
+          }
+        },
+        "sensors": {
+          "title": "Sensor values",
+          "description": "Sensors found on the same device are filled in already. All fields are optional.",
+          "data": {
+            "lux": "Illuminance (lux)",
+            "battery": "Battery level",
+            "sensitivity": "Motion sensitivity"
+          },
+          "data_description": {
+            "lux": "Needed for the lux threshold.",
+            "sensitivity": "Can then be set on the \"Bewegung\" tab."
+          }
+        }
+      }
+    }
+  }
+}

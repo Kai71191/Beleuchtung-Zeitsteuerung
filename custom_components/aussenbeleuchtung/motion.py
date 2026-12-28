@@ -1,0 +1,483 @@
+"""Bewegungsmelder: Licht bei Bewegung, abhängig von Helligkeit und Tageszeit.
+
+Zusammenspiel mit dem Zeitplan: Eine Lampe, die der Melder eingeschaltet hat,
+ist "gehalten". Die Leuchtdauer des Zeitfensters läuft ab der erkannten
+Bewegung; jede neue Erkennung startet sie neu. Ist sie abgelaufen und wird noch
+Bewegung gemeldet, bleibt das Licht an, bis die Bewegung endet. Lampen, die schon
+leuchteten, werden nur auf Wunsch angepasst und danach zurückgestellt.
+Übernimmt der Zeitplan oder jemand von Hand, endet das Halten.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Iterable
+from copy import deepcopy
+from dataclasses import dataclass, field
+from datetime import datetime, time, timedelta
+import logging
+from typing import TYPE_CHECKING, Any
+
+from homeassistant.components.light import (
+    ATTR_BRIGHTNESS,
+    ATTR_COLOR_MODE,
+    ATTR_COLOR_TEMP_KELVIN,
+    ATTR_RGB_COLOR,
+    ColorMode,
+)
+from homeassistant.const import STATE_ON, STATE_UNAVAILABLE
+from homeassistant.core import Event, State, callback
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
+from homeassistant.util import dt as dt_util
+
+from .const import (
+    CONF_BATTERY,
+    CONF_LAMPS,
+    CONF_LUX,
+    CONF_MOTION,
+    CONF_SENSITIVITY,
+    DAY_SLOTS,
+    MODE_AUTO,
+    SUBENTRY_MOTION,
+    default_motion,
+    default_zone,
+)
+
+if TYPE_CHECKING:
+    from .manager import LightingManager
+
+_LOGGER = logging.getLogger(__name__)
+
+# So lange darf ein Lux-Wert aus der Zeit mit eigenem Licht ignoriert werden
+STALE_LUX = timedelta(minutes=30)
+
+
+@dataclass(slots=True)
+class Zone:
+    """Ein Bewegungsmelder mit seinen Lampen."""
+
+    id: str
+    name: str
+    motion: str
+    lamps: list[str]
+    lux: str | None
+    battery: str | None
+    sensitivity: str | None
+    settings: dict[str, Any] = field(default_factory=dict)
+    # Laufzeit: aktiv heißt Leuchtdauer läuft oder Bewegung hält an
+    active: bool = False
+    slot: str | None = None
+    until: datetime | None = None
+    lit_until: datetime | None = None
+    # Letzte erkannte Bewegung (ISO, UTC), übersteht Neustarts
+    last_motion: str | None = None
+    cancel: Callable[[], None] | None = None
+
+
+def ordered_starts(starts: dict[str, str]) -> list[tuple[time, str]]:
+    """Tageszeiten nach Beginn sortiert."""
+    return sorted(
+        ((time.fromisoformat(starts[slot]), slot) for slot in DAY_SLOTS),
+        key=lambda item: item[0],
+    )
+
+
+def slot_at(starts: dict[str, str], moment: time) -> str:
+    """Tageszeit zu einer Uhrzeit. Vor dem ersten Beginn gilt die letzte."""
+    order = ordered_starts(starts)
+    return next((slot for begin, slot in reversed(order) if begin <= moment), order[-1][1])
+
+
+def capture(state: State) -> dict[str, Any]:
+    """Aktuelles Licht so festhalten, dass es sich wiederherstellen lässt."""
+    attrs = state.attributes
+    data: dict[str, Any] = {}
+    if attrs.get(ATTR_BRIGHTNESS) is not None:
+        data[ATTR_BRIGHTNESS] = attrs[ATTR_BRIGHTNESS]
+    if attrs.get(ATTR_COLOR_MODE) == ColorMode.COLOR_TEMP:
+        if attrs.get(ATTR_COLOR_TEMP_KELVIN):
+            data[ATTR_COLOR_TEMP_KELVIN] = attrs[ATTR_COLOR_TEMP_KELVIN]
+    elif attrs.get(ATTR_COLOR_MODE) not in (
+        None,
+        ColorMode.BRIGHTNESS,
+        ColorMode.ONOFF,
+        ColorMode.WHITE,
+    ) and attrs.get(ATTR_RGB_COLOR):
+        data[ATTR_RGB_COLOR] = list(attrs[ATTR_RGB_COLOR])
+    return data
+
+
+class MotionController:
+    """Wertet alle Bewegungsmelder aus."""
+
+    def __init__(self, manager: LightingManager) -> None:
+        """Melder aus den Untereinträgen übernehmen."""
+        self.manager = manager
+        self.hass = manager.hass
+        self.config: dict[str, Any] = default_motion()
+        self.zones: dict[str, Zone] = {
+            sub.subentry_id: Zone(
+                id=sub.subentry_id,
+                name=sub.title,
+                motion=sub.data[CONF_MOTION],
+                lamps=list(sub.data[CONF_LAMPS]),
+                lux=sub.data.get(CONF_LUX),
+                battery=sub.data.get(CONF_BATTERY),
+                sensitivity=sub.data.get(CONF_SENSITIVITY),
+            )
+            for sub in manager.entry.subentries.values()
+            if sub.subentry_type == SUBENTRY_MOTION
+        }
+        # Je Lampe: {"prev": None (war aus) oder Licht davor, "zones": [ids]}
+        self.held: dict[str, dict[str, Any]] = {}
+        self._stored_zones: dict[str, Any] = {}
+        self._unsub: list[Callable[[], None]] = []
+        self._started = False
+
+    # ---------------------------------------------------------------- Aufbau
+
+    def load(self, data: dict[str, Any]) -> None:
+        """Gespeicherte Einstellungen übernehmen."""
+        self.config = default_motion() | data.get("config", {})
+        self._stored_zones = data.get("zones", {})
+        for zone in self.zones.values():
+            stored = dict(self._stored_zones.get(zone.id, {}))
+            # Bis 1.3.0 gab es eine Zeit je Melder, jetzt je Zeitfenster.
+            delay = stored.pop("delay", 3)
+            for slot in stored.get("slots", {}).values():
+                slot.setdefault("delay", delay)
+            zone.settings = default_zone() | stored
+            zone.last_motion = data.get("last_motion", {}).get(zone.id)
+        self.held = data.get("held", {})
+
+    def data(self) -> dict[str, Any]:
+        """Zu speichernder Stand."""
+        return {
+            "config": self.config,
+            "zones": {zone.id: zone.settings for zone in self.zones.values()},
+            "held": self.held,
+            "last_motion": {
+                zone.id: zone.last_motion
+                for zone in self.zones.values()
+                if zone.last_motion
+            },
+        }
+
+    async def async_start(self) -> None:
+        """Überwachung beginnen und angefangene Schaltungen fortsetzen."""
+        self._started = True
+        if sensors := {zone.motion for zone in self.zones.values()}:
+            self._unsub.append(
+                async_track_state_change_event(self.hass, sensors, self._motion_changed)
+            )
+        if sensors := {zone.lux for zone in self.zones.values() if zone.lux}:
+            self._unsub.append(
+                async_track_state_change_event(self.hass, sensors, self._lux_changed)
+            )
+        orphans = []
+        for eid, hold in list(self.held.items()):
+            hold["zones"] = [
+                zid
+                for zid in hold["zones"]
+                if zid in self.zones and eid in self.zones[zid].lamps
+            ]
+            for zid in hold["zones"]:
+                self.zones[zid].active = True
+            if not hold["zones"]:
+                orphans.append((eid, self.held.pop(eid)["prev"]))
+        jobs = [self._give_back(eid, prev) for eid, prev in orphans]
+        for zone in self.zones.values():
+            if not zone.active:
+                if self._moving(zone):
+                    jobs += self._begin(zone)
+            elif not self._usable(zone):
+                jobs += self._end(zone)
+            elif not self._moving(zone):
+                self._arm(zone, self.slot_of(zone))
+                if zone.until is None:
+                    jobs += self._end(zone)
+        await self._run(jobs)
+
+    def stop(self) -> None:
+        """Überwachung beenden. Gehaltene Lampen bleiben gespeichert."""
+        self._started = False
+        for unsub in self._unsub:
+            unsub()
+        self._unsub.clear()
+        for zone in self.zones.values():
+            self._cancel(zone)
+
+    # ------------------------------------------------------------- Bewertung
+
+    def _moving(self, zone: Zone) -> bool:
+        state = self.hass.states.get(zone.motion)
+        return state is not None and state.state == STATE_ON
+
+    def _usable(self, zone: Zone) -> bool:
+        return self.config["mode"] == MODE_AUTO and zone.settings["enabled"]
+
+    def _dark(self, zone: Zone) -> bool:
+        """Dunkel genug? Ohne Messwert gilt es als dunkel."""
+        if not zone.lux or not zone.settings["lux_enabled"]:
+            return True
+        lux = self.manager.number_of(zone.lux)
+        state = self.hass.states.get(zone.lux)
+        if (
+            state
+            and zone.lit_until
+            and state.last_reported < zone.lit_until
+            and dt_util.utcnow() - zone.lit_until < STALE_LUX
+        ):
+            # Der Wert stammt noch aus der Zeit, als die eigene Lampe leuchtete.
+            return True
+        return lux is None or lux < zone.settings["lux_max"]
+
+    def starts_of(self, zone: Zone) -> dict[str, str]:
+        """Eigene oder gemeinsame Zeitfenster."""
+        return zone.settings["starts"] or self.config["starts"]
+
+    def slot_of(self, zone: Zone) -> str:
+        """Aktuelle Tageszeit."""
+        return slot_at(self.starts_of(zone), dt_util.now().time())
+
+    # ------------------------------------------------------------ Ereignisse
+
+    @callback
+    def _motion_changed(self, event: Event) -> None:
+        old, new = event.data["old_state"], event.data["new_state"]
+        was = old is not None and old.state == STATE_ON
+        now = new is not None and new.state == STATE_ON
+        if was == now:
+            return
+        jobs: list[Any] = []
+        for zone in self.zones.values():
+            if zone.motion != event.data["entity_id"]:
+                continue
+            if now:
+                # Auch merken, wenn es zu hell oder der Melder abgeschaltet ist
+                zone.last_motion = dt_util.utcnow().isoformat()
+                jobs += self._begin(zone)
+            elif zone.active and zone.until is None:
+                # Leuchtdauer ist schon abgelaufen, nur die Bewegung hielt noch
+                jobs += self._end(zone)
+        self._schedule(jobs)
+
+    @callback
+    def _lux_changed(self, event: Event) -> None:
+        """Wird es während einer Bewegung dunkel, geht das Licht noch an."""
+        jobs: list[Any] = []
+        for zone in self.zones.values():
+            if (
+                zone.lux == event.data["entity_id"]
+                and not zone.active
+                and self._moving(zone)
+            ):
+                jobs += self._begin(zone)
+        if jobs:
+            self._schedule(jobs)
+
+    @callback
+    def _schedule(self, jobs: list[Any]) -> None:
+        self.manager.entry.async_create_task(self.hass, self._run(jobs))
+
+    async def _run(self, jobs: Iterable[Any]) -> None:
+        await asyncio.gather(*jobs)
+        self.manager.save()
+        self.manager.notify()
+
+    # ---------------------------------------------------------------- Ablauf
+    # Diese Methoden ändern den Zustand sofort und liefern die Schaltbefehle.
+
+    def _begin(self, zone: Zone) -> list[Any]:
+        """Bewegung beginnt."""
+        if not self._usable(zone):
+            return []
+        if zone.active:
+            self._cancel(zone)
+        elif not self._dark(zone):
+            return []
+        slot = self.slot_of(zone)
+        if not zone.settings["slots"][slot]["enabled"]:
+            return []
+        new_slot, zone.slot, zone.active = zone.slot != slot, slot, True
+        self._arm(zone, slot)
+        jobs = []
+        for eid in zone.lamps:
+            state = self.hass.states.get(eid)
+            if state is None or state.state == STATE_UNAVAILABLE:
+                continue
+            hold = self.held.get(eid)
+            if state.state != STATE_ON:
+                self._hold(eid, zone, None)
+            elif hold:
+                known = zone.id in hold["zones"]
+                self._hold(eid, zone, hold["prev"])
+                if known and not new_slot:
+                    continue
+            elif zone.settings["adjust"]:
+                self._hold(eid, zone, capture(state))
+            else:
+                continue
+            jobs.append(self._light_up(eid, zone))
+        return jobs
+
+    def _arm(self, zone: Zone, slot: str) -> None:
+        """Leuchtdauer des Zeitfensters starten."""
+        self._cancel(zone)
+        # 0 Minuten: Dann entscheidet allein das Ende der Bewegung.
+        delay = timedelta(minutes=zone.settings["slots"][slot]["delay"])
+
+        @callback
+        def finished(_now: datetime) -> None:
+            zone.cancel = None
+            zone.until = None
+            # Wird noch Bewegung gemeldet, endet das Licht erst mit ihr.
+            self._schedule([] if self._moving(zone) else self._end(zone))
+
+        if not delay:
+            return
+        zone.until = dt_util.utcnow() + delay
+        zone.cancel = async_call_later(self.hass, delay, finished)
+
+    def _end(self, zone: Zone) -> list[Any]:
+        """Leuchtdauer vorbei: Lampen zurückgeben."""
+        self._cancel(zone)
+        zone.active, zone.slot = False, None
+        jobs = []
+        for eid, hold in list(self.held.items()):
+            if zone.id not in hold["zones"]:
+                continue
+            hold["zones"].remove(zone.id)
+            zone.lit_until = dt_util.utcnow()
+            if not hold["zones"]:
+                del self.held[eid]
+                jobs.append(self._give_back(eid, hold["prev"]))
+        return jobs
+
+    @staticmethod
+    def _cancel(zone: Zone) -> None:
+        zone.until = None
+        if zone.cancel:
+            zone.cancel()
+            zone.cancel = None
+
+    def _hold(self, eid: str, zone: Zone, prev: dict[str, Any] | None) -> None:
+        zones = [z for z in self.held.get(eid, {}).get("zones", []) if z != zone.id]
+        self.held[eid] = {"prev": prev, "zones": [*zones, zone.id]}
+
+    async def _light_up(self, eid: str, zone: Zone) -> None:
+        light = zone.settings["slots"][zone.slot or self.slot_of(zone)]["light"]
+        await self._send(eid, True, self.manager.light_data(eid, light))
+
+    async def _give_back(self, eid: str, prev: dict[str, Any] | None) -> None:
+        """Vorherigen Zustand herstellen: aus oder das Licht davor."""
+        if prev is None:
+            await self._send(eid, False, {})
+            return
+        # Wer die Lampe inzwischen ausgeschaltet hat, will sie nicht wieder an.
+        state = self.hass.states.get(eid)
+        if prev and state is not None and state.state == STATE_ON:
+            await self._send(eid, True, prev)
+
+    async def _send(self, eid: str, turn_on: bool, data: dict[str, Any]) -> None:
+        try:
+            await self.manager.call(eid, turn_on, data)
+        except Exception as err:  # noqa: BLE001 - eine Lampe darf andere nicht stoppen
+            _LOGGER.warning("%s bei Bewegung nicht geschaltet: %s", eid, err)
+
+    # ------------------------------------------- Zusammenspiel mit Zeitplan
+
+    def release(self, eid: str) -> None:
+        """Jemand anderes bestimmt jetzt über die Lampe."""
+        self.held.pop(eid, None)
+
+    def schedule_on(self, eid: str, light: dict[str, Any]) -> bool:
+        """Zeitplan will einschalten. True: später, nach der Bewegung."""
+        hold = self.held.get(eid)
+        if hold and any(self.zones[z].settings["adjust"] for z in hold["zones"]):
+            hold["prev"] = light
+            return True
+        self.release(eid)
+        return False
+
+    async def schedule_off(self, eid: str) -> bool:
+        """Zeitplan will ausschalten. True: Bewegung hält das Licht noch an."""
+        if hold := self.held.get(eid):
+            hold["prev"] = None
+            return True
+        for zone in self.zones.values():
+            if zone.active and eid in zone.lamps:
+                self._hold(eid, zone, None)
+                await self._light_up(eid, zone)
+                return True
+        return False
+
+    # ---------------------------------------------------------- Einstellungen
+
+    async def async_update(self, changes: dict[str, Any]) -> None:
+        """Betriebsart oder gemeinsame Zeitfenster ändern."""
+        self.config.update(deepcopy(changes))
+        await self._refresh(self.zones.values(), relight=False)
+
+    async def async_update_zone(self, zone_id: str, changes: dict[str, Any]) -> None:
+        """Einstellungen eines Melders ändern."""
+        zone = self.zones[zone_id]
+        zone.settings.update(deepcopy(changes))
+        await self._refresh([zone], relight="slots" in changes)
+
+    async def _refresh(self, zones: Iterable[Zone], *, relight: bool) -> None:
+        jobs: list[Any] = []
+        for zone in zones:
+            if zone.active and not self._usable(zone):
+                jobs += self._end(zone)
+            elif zone.active and relight:
+                # Leuchtet es gerade, ist die neue Einstellung sofort zu sehen.
+                jobs += [
+                    self._light_up(eid, zone)
+                    for eid, hold in self.held.items()
+                    if zone.id in hold["zones"]
+                    and (state := self.hass.states.get(eid))
+                    and state.state == STATE_ON
+                ]
+            elif not zone.active and self._started and self._moving(zone):
+                jobs += self._begin(zone)
+        await self._run(jobs)
+
+    # ---------------------------------------------------------------- Ausgabe
+
+    def _windows(self, starts: dict[str, str]) -> list[dict[str, str]]:
+        order = ordered_starts(starts)
+        return [
+            {
+                "slot": slot,
+                "start": begin.strftime("%H:%M"),
+                "end": order[(i + 1) % len(order)][0].strftime("%H:%M"),
+            }
+            for i, (begin, slot) in enumerate(order)
+        ]
+
+    def snapshot(self) -> dict[str, Any]:
+        """Stand für die Oberfläche."""
+        return {
+            "id": "motion",
+            **self.config,
+            "windows": self._windows(self.config["starts"]),
+            "zones": [
+                {
+                    "id": zone.id,
+                    "name": zone.name,
+                    "motion": zone.motion,
+                    "lamps": zone.lamps,
+                    "lux": zone.lux,
+                    "battery": zone.battery,
+                    "sensitivity": zone.sensitivity,
+                    **zone.settings,
+                    "active": zone.active,
+                    "last_motion": zone.last_motion,
+                    "lit": any(zone.id in h["zones"] for h in self.held.values()),
+                    "until": zone.until.isoformat() if zone.until else None,
+                    "windows": self._windows(self.starts_of(zone)),
+                }
+                for zone in self.zones.values()
+            ],
+        }
