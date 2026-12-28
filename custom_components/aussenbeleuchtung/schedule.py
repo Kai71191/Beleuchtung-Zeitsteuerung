@@ -80,6 +80,16 @@ def build_windows(
     return windows
 
 
+def in_season(season: dict[str, Any] | None, day: date) -> bool:
+    """Ob der Tag im Zeitraum liegt. Er darf über den Jahreswechsel gehen."""
+    if not season or not season["enabled"]:
+        return True
+    today, start, end = day.strftime("%m-%d"), season["start"], season["end"]
+    if start <= end:
+        return start <= today <= end
+    return today >= start or today <= end
+
+
 def is_on(
     windows: Iterable[Window], moment: datetime, blocked_day: date | None = None
 ) -> bool:

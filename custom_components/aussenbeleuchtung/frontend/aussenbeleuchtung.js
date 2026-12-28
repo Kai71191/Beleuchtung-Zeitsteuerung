@@ -35,6 +35,13 @@
     very_low: "Sehr niedrig", low: "Niedrig", medium: "Mittel", high: "Hoch",
     very_high: "Sehr hoch", max: "Maximal",
   };
+  const MONTHS = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli",
+    "August", "September", "Oktober", "November", "Dezember"];
+  const DAYS = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  const two = (n) => String(n).padStart(2, "0");
+  const dayText = (md) => `${Number(md.slice(3))}. ${MONTHS[Number(md.slice(0, 2)) - 1]}`;
+  const CAN_FADE = 32; // LightEntityFeature.TRANSITION
+  const BLOCK_TEXT = { person: ["Zuhause", "Abwesend"], media_player: ["Spielt", "Spielt nicht"] };
   const minutes = (text) => Number(text.slice(0, 2)) * 60 + Number(text.slice(3, 5));
   /* Lux-Regler: logarithmisch von 1 bis 10000, auf gut lesbare Werte gerundet */
   const luxOf = (pos) => {
@@ -277,6 +284,9 @@
     .day.small i { font-size:0; }
     .day b { position:absolute; top:0; bottom:0; width:2px; margin-left:-1px;
       background:#fff; box-shadow:0 0 0 1px rgba(0,0,0,.55); }
+    .soc .dates { grid-column:1 / -1; display:grid; gap:8px; }
+    .soc .dates div { display:grid; grid-template-columns:32px 76px minmax(0,1fr); gap:8px; align-items:center; font-size:14px; color:var(--muted); }
+    .soc .dates select { color:var(--primary-text-color); font-size:16px; }
     .starts { display:grid; gap:8px; margin-top:12px; }
     .starts div { display:grid; grid-template-columns:12px minmax(0,1fr) 124px; gap:10px; align-items:center; }
     .starts i { width:12px; height:12px; border-radius:50%; box-shadow:0 0 0 1px var(--line); }
@@ -390,7 +400,7 @@
             this._server = data;
             this._watched = [
               ...data.groups.flatMap((g) => g.circuits.map((c) => c.entity_id)),
-              ...data.motion.zones.flatMap((z) => [z.motion, z.lux, z.battery, z.sensitivity, ...z.lamps]),
+              ...data.motion.zones.flatMap((z) => [...z.motions, z.blocker, z.lux, z.battery, z.sensitivity, ...z.lamps]),
             ].filter(Boolean);
             this._error = null;
             this._applyDrafts();
@@ -486,6 +496,17 @@
     _lampsOf(id) {
       return this._zone(id)?.lamps || [id];
     }
+    _setFade(id, part, seconds, delay) {
+      if (!Number.isFinite(seconds)) return;
+      const fade = { ...this._scope(id).fade, [part]: clamp(seconds, 0, 300) };
+      this._save(id, { fade }, delay);
+    }
+    _isMoving(zone) {
+      return zone.motions.some((eid) => this._hass.states[eid]?.state === "on");
+    }
+    _nameOf(eid) {
+      return this._hass.states[eid]?.attributes.friendly_name || eid;
+    }
     _setSensitivity(id, value) {
       const eid = this._zone(id).sensitivity;
       const domain = eid.split(".")[0];
@@ -533,6 +554,16 @@
         const schedule = clone(this._scope(id).schedule);
         schedule[value].enabled = !schedule[value].enabled;
         this._save(id, { schedule });
+      } else if (act === "season") {
+        const { season } = this._scope(id);
+        this._save(id, { season: { ...season, enabled: !season.enabled } });
+      } else if (act === "fade") {
+        const { fade } = this._scope(id);
+        this._save(id, { fade: { ...fade, enabled: !fade.enabled } });
+      } else if (act === "fade-step") {
+        this._setFade(id, part, this._scope(id).fade[part] + Number(value), SAVE_DELAY);
+      } else if (act === "block-when") {
+        this._save(id, { block_when: value });
       } else if (act === "soc") {
         this._save(id, { soc_enabled: !this._scope(id).soc_enabled });
       } else if (act === "soc-step") {
@@ -655,6 +686,15 @@
         if (Number.isFinite(minutes)) {
           this._editPoint(el, (p) => (p.offset = clamp(minutes, -720, 720)), 0);
         }
+      } else if (field === "season") {
+        const season = { ...this._scope(id).season };
+        let [month, day] = season[part].split("-").map(Number);
+        if (el.dataset.unit === "month") month = Number(el.value);
+        else day = Number(el.value);
+        season[part] = `${two(month)}-${two(Math.min(day, DAYS[month - 1]))}`;
+        this._save(id, { season });
+      } else if (field === "fade") {
+        if (el.value !== "") this._setFade(id, part, Math.round(Number(el.value)), 0);
       } else if (field === "soc") {
         const limit = Math.round(Number(el.value));
         if (el.value !== "" && Number.isFinite(limit)) {
@@ -728,7 +768,8 @@
         return next ? `An bis ${this._when(next.at)}` : "An";
       }
       if (on) return "Von Hand eingeschaltet";
-      return next ? `Ein ${this._at(next.at)}` : "Keine Schaltung geplant";
+      if (next) return `Ein ${this._at(next.at)}`;
+      return group.paused ? `Pause bis ${dayText(group.season.start)}` : "Keine Schaltung geplant";
     }
 
     /* ------------------------------------------------------------- Bausteine */
@@ -818,6 +859,7 @@
         .join("")}</div>`;
     }
     _sharedWindows(group) {
+      if (group.paused) return [];
       return Object.keys(SLOTS)
         .filter((slot) => group.schedule[slot].enabled && group.preview[slot].valid)
         .flatMap((slot) => {
@@ -848,6 +890,49 @@
             ? `<div class="limit"><span>Aus lassen unter (%)</span>${this._stepper("soc-step", "soc", group.soc_min, 5, "Mindest-Ladestand", id)}</div>`
             : ""
         }
+      </div>`;
+    }
+    _season(group) {
+      if (!group.season) return "";
+      const { season } = group;
+      const id = `data-id="${group.id}"`;
+      const pick = (part, label) => {
+        const [month, day] = season[part].split("-").map(Number);
+        const days = Array.from({ length: DAYS[month - 1] }, (_, i) => i + 1);
+        return `<div><span>${label}</span>
+          <select data-field="season" ${id} data-part="${part}" data-unit="day" aria-label="${label}: Tag">${days
+            .map((d) => `<option value="${d}" ${d === day ? "selected" : ""}>${d}.</option>`)
+            .join("")}</select>
+          <select data-field="season" ${id} data-part="${part}" data-unit="month" aria-label="${label}: Monat">${MONTHS.map(
+            (m, i) => `<option value="${i + 1}" ${i + 1 === month ? "selected" : ""}>${m}</option>`
+          ).join("")}</select></div>`;
+      };
+      const hint = !season.enabled
+        ? "Aus: Die Zeiten gelten das ganze Jahr."
+        : group.paused
+          ? `Pause bis ${dayText(season.start)}`
+          : `Aktiv bis einschließlich ${dayText(season.end)}`;
+      return `<div class="soc" data-key="season">
+        <div class="txt">Nur in diesem Zeitraum<span>${hint}</span></div>
+        ${this._switch("season", season.enabled, "Nur in diesem Zeitraum", id)}
+        ${season.enabled ? `<div class="dates">${pick("start", "Von")}${pick("end", "Bis")}</div>` : ""}
+      </div>`;
+    }
+    _fade(id, fade, lamps, ready) {
+      const attrs = `data-id="${id}"`;
+      const fits = lamps.filter(
+        (eid) => (this._hass.states[eid]?.attributes.supported_features || 0) & CAN_FADE && ready(eid)
+      ).length;
+      const need = id === "motion" ? "Die Lampe muss weiche Übergänge können." : "Nötig sind weiche Übergänge und eine feste Helligkeit.";
+      const hint = fade.enabled
+        ? `Wirkt bei ${fits} von ${lamps.length} Lampen.${fits < lamps.length ? ` ${need}` : ""}`
+        : "Nur die Helligkeit, die Farbe wechselt sofort.";
+      const row = (part, label) =>
+        `<div class="limit"><span>${label} (Sekunden)</span>${this._stepper("fade-step", "fade", fade[part], 1, `Weiches ${label}`, `${attrs} data-part="${part}"`)}</div>`;
+      return `<div class="soc" data-key="fade">
+        <div class="txt">Weiches Dimmen<span>${hint}</span></div>
+        ${this._switch("fade", fade.enabled, "Weiches Dimmen", attrs)}
+        ${fade.enabled ? row("on", "Einschalten") + row("off", "Ausschalten") : ""}
       </div>`;
     }
     /* Was die Lampe kann, meldet Home Assistant in supported_color_modes. */
@@ -987,7 +1072,9 @@
           ? `Nächste Schaltung ${this._at(next.at)}: ${count} ${count === 1 ? "Kreis" : "Kreise"} ${
               next.on.length && next.off.length ? "schalten" : next.on.length ? "ein" : "aus"
             }`
-          : "Keine Schaltung geplant";
+          : group.paused
+            ? `Saisonpause bis ${dayText(group.season.start)}`
+            : "Keine Schaltung geplant";
       const open = this._open.has(group.id);
       const modes = [["auto", "Automatik"], ["off", "Aus"]]
         .map(
@@ -1010,7 +1097,14 @@
           </button>
           ${open ? this._slots(group.id, group.schedule, group.preview) : ""}
         </div>
+        ${this._season(group)}
         ${this._soc(group)}
+        ${this._fade(
+          group.id,
+          group.fade,
+          group.circuits.map((c) => c.entity_id),
+          (eid) => !!group.circuits.find((c) => c.entity_id === eid).light.brightness
+        )}
         <div class="list" data-key="list">${group.circuits.map((c) => this._circuit(group, c)).join("")}</div>
       </section>`;
     }
@@ -1054,14 +1148,15 @@
     }
     _zoneStatus(zone, part) {
       if (this._data.motion.mode === "off" || !zone.enabled) return "Ausgeschaltet";
-      const state = this._hass.states[zone.motion];
-      if (!state) return "Melder nicht gefunden";
-      const moving = state.state === "on";
+      const states = zone.motions.map((eid) => this._hass.states[eid]?.state).filter(Boolean);
+      if (!states.length) return "Melder nicht gefunden";
+      const moving = this._isMoving(zone);
       if (zone.active && moving) {
         return zone.lit ? "Bewegung, Licht an" : "Bewegung, Lampen leuchten schon";
       }
       if (zone.lit && zone.until) return `Keine Bewegung, Licht bis ${this._clockText(zone.until)}`;
-      if (state.state === "unavailable") return "Melder nicht erreichbar";
+      if (zone.blocked) return `Gesperrt durch „${this._nameOf(zone.blocker)}“`;
+      if (states.every((s) => s === "unavailable")) return "Melder nicht erreichbar";
       if (!moving) return "Keine Bewegung";
       if (!zone.slots[part].enabled) return `Bewegung, ${DAY[part].name} ohne Licht`;
       const lux = zone.lux ? this._number(zone.lux) : null;
@@ -1095,6 +1190,9 @@
           : level === null ? "Batterie unbekannt" : `Batterie ${Math.round(level)} %`;
         items.push(`<span class="${low ? "low" : ""}"><ha-icon icon="${low ? "mdi:battery-alert-variant-outline" : "mdi:battery"}"></ha-icon>${text}</span>`);
       }
+      if (zone.motions.length > 1) {
+        items.push(`<span><ha-icon icon="mdi:motion-sensor"></ha-icon>${zone.motions.length} Sensoren</span>`);
+      }
       const n = zone.lamps.length;
       items.push(`<span><ha-icon icon="mdi:lightbulb-outline"></ha-icon>${n} ${n === 1 ? "Lampe" : "Lampen"}</span>`);
       return `<div class="meta">${items.join("")}</div>`;
@@ -1117,6 +1215,18 @@
         control = this._stepper("sens-step", "sens", esc(state.state), state.attributes.step || 1, "Bewegungsempfindlichkeit", id);
       } else control = esc(name(state.state));
       return `<section class="part" data-key="sens"><div class="pair"><div>Bewegungsempfindlichkeit</div>${control}</div></section>`;
+    }
+    _blocker(zone, id) {
+      if (!zone.blocker) return "";
+      const [on, off] = BLOCK_TEXT[zone.blocker.split(".")[0]] || ["Ein", "Aus"];
+      const button = (value, text) =>
+        `<button data-act="block-when" ${id} data-value="${value}" aria-pressed="${zone.block_when === value}">${text}</button>`;
+      return `<section class="part" data-key="block">
+        <div class="pair"><div>Sperre: ${esc(this._nameOf(zone.blocker))}<small>${
+          zone.blocked ? "Gesperrt, bei Bewegung geht kein Licht an." : "Zurzeit nicht gesperrt."
+        }</small></div></div>
+        <div class="pair"><div>Sperren bei</div><div class="seg">${button("on", on)}${button("off", off)}</div></div>
+      </section>`;
     }
     _luxPart(zone, id) {
       if (!zone.lux) {
@@ -1142,11 +1252,9 @@
       const now = this._currentPart(zone.windows);
       const part = this._parts.get(zone.id) || now;
       const open = this._open.has(zone.id);
-      const moving = this._hass.states[zone.motion]?.state === "on";
+      const moving = this._isMoving(zone);
       const slot = zone.slots[part];
-      const names = zone.lamps
-        .map((eid) => this._hass.states[eid]?.attributes.friendly_name || eid)
-        .join(", ");
+      const names = (list) => esc(list.map((eid) => this._nameOf(eid)).join(", "));
       const tabs = Object.entries(DAY)
         .map(
           ([k, v]) =>
@@ -1189,7 +1297,12 @@
           ${zone.starts ? this._dayBar(zone.windows, true) + this._starts(zone.id, zone.starts, zone.windows) : ""}
         </section>
         ${this._sensitivity(zone, id)}
-        <section class="part" data-key="lamps"><p class="tip">Schaltet: ${esc(names)}</p></section>
+        ${this._blocker(zone, id)}
+        <section class="part" data-key="lamps">
+          <p class="tip">Lampen: ${names(zone.lamps)}</p>
+          <p class="tip">${zone.motions.length > 1 ? "Sensoren" : "Sensor"}: ${names(zone.motions)}</p>
+          <p class="tip">Weitere Sensoren${zone.blocker ? "" : " oder eine Sperre"} ergänzt du unter Geräte &amp; Dienste über das Zahnrad am Melder.</p>
+        </section>
       </div>`;
       return `<div class="row ${zone.lit ? "on" : moving ? "moving" : ""}" data-key="${esc(zone.id)}">
         <div class="line">
@@ -1212,7 +1325,7 @@
       }
       const off = motion.mode === "off";
       const open = this._open.has("motion");
-      const moving = motion.zones.filter((z) => this._hass.states[z.motion]?.state === "on").length;
+      const moving = motion.zones.filter((z) => this._isMoving(z)).length;
       const now = DAY[this._currentPart(motion.windows)].name;
       const text = off
         ? "Bewegungssteuerung ist aus"
@@ -1234,6 +1347,7 @@
             <strong>Gemeinsame Zeitfenster</strong><span class="hint">${open ? "Schließen" : "Ändern"}</span></button>
           ${open ? this._starts("motion", motion.starts, motion.windows) : ""}
         </div>
+        ${this._fade("motion", motion.fade, [...new Set(motion.zones.flatMap((z) => z.lamps))], () => true)}
         <div class="list" data-key="list">${motion.zones.map((z) => this._zoneRow(z)).join("")}</div>
       </section>`;
     }

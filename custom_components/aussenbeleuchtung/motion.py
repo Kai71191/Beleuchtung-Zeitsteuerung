@@ -25,13 +25,15 @@ from homeassistant.components.light import (
     ATTR_RGB_COLOR,
     ColorMode,
 )
-from homeassistant.const import STATE_ON, STATE_UNAVAILABLE
+from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Event, State, callback
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_BATTERY,
+    CONF_BLOCKER,
+    CONF_EXTRA_MOTION,
     CONF_LAMPS,
     CONF_LUX,
     CONF_MOTION,
@@ -51,6 +53,9 @@ _LOGGER = logging.getLogger(__name__)
 # So lange darf ein Lux-Wert aus der Zeit mit eigenem Licht ignoriert werden
 STALE_LUX = timedelta(minutes=30)
 
+# Zustände, die bei einer Sperre als "an" zählen
+BLOCK_ACTIVE = {STATE_ON, "playing", "home"}
+
 
 @dataclass(slots=True)
 class Zone:
@@ -58,11 +63,12 @@ class Zone:
 
     id: str
     name: str
-    motion: str
+    motions: list[str]
     lamps: list[str]
     lux: str | None
     battery: str | None
     sensitivity: str | None
+    blocker: str | None
     settings: dict[str, Any] = field(default_factory=dict)
     # Laufzeit: aktiv heißt Leuchtdauer läuft oder Bewegung hält an
     active: bool = False
@@ -119,11 +125,12 @@ class MotionController:
             sub.subentry_id: Zone(
                 id=sub.subentry_id,
                 name=sub.title,
-                motion=sub.data[CONF_MOTION],
+                motions=[sub.data[CONF_MOTION], *sub.data.get(CONF_EXTRA_MOTION, [])],
                 lamps=list(sub.data[CONF_LAMPS]),
                 lux=sub.data.get(CONF_LUX),
                 battery=sub.data.get(CONF_BATTERY),
                 sensitivity=sub.data.get(CONF_SENSITIVITY),
+                blocker=sub.data.get(CONF_BLOCKER),
             )
             for sub in manager.entry.subentries.values()
             if sub.subentry_type == SUBENTRY_MOTION
@@ -166,13 +173,19 @@ class MotionController:
     async def async_start(self) -> None:
         """Überwachung beginnen und angefangene Schaltungen fortsetzen."""
         self._started = True
-        if sensors := {zone.motion for zone in self.zones.values()}:
+        if sensors := {eid for zone in self.zones.values() for eid in zone.motions}:
             self._unsub.append(
                 async_track_state_change_event(self.hass, sensors, self._motion_changed)
             )
         if sensors := {zone.lux for zone in self.zones.values() if zone.lux}:
             self._unsub.append(
                 async_track_state_change_event(self.hass, sensors, self._lux_changed)
+            )
+        if blockers := {zone.blocker for zone in self.zones.values() if zone.blocker}:
+            self._unsub.append(
+                async_track_state_change_event(
+                    self.hass, blockers, self._blocker_changed
+                )
             )
         orphans = []
         for eid, hold in list(self.held.items()):
@@ -210,8 +223,21 @@ class MotionController:
     # ------------------------------------------------------------- Bewertung
 
     def _moving(self, zone: Zone) -> bool:
-        state = self.hass.states.get(zone.motion)
-        return state is not None and state.state == STATE_ON
+        """Ob mindestens einer der Melder Bewegung meldet."""
+        return any(
+            (state := self.hass.states.get(eid)) is not None
+            and state.state == STATE_ON
+            for eid in zone.motions
+        )
+
+    def _blocked(self, zone: Zone) -> bool:
+        """Ob die Sperre aktiv ist. Ohne bekannten Zustand sperrt sie nicht."""
+        if not zone.blocker or not (state := self.hass.states.get(zone.blocker)):
+            return False
+        if state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return False
+        active = state.state in BLOCK_ACTIVE
+        return active == (zone.settings["block_when"] == "on")
 
     def _usable(self, zone: Zone) -> bool:
         return self.config["mode"] == MODE_AUTO and zone.settings["enabled"]
@@ -251,13 +277,13 @@ class MotionController:
             return
         jobs: list[Any] = []
         for zone in self.zones.values():
-            if zone.motion != event.data["entity_id"]:
+            if event.data["entity_id"] not in zone.motions:
                 continue
             if now:
                 # Auch merken, wenn es zu hell oder der Melder abgeschaltet ist
                 zone.last_motion = dt_util.utcnow().isoformat()
                 jobs += self._begin(zone)
-            elif zone.active and zone.until is None:
+            elif zone.active and zone.until is None and not self._moving(zone):
                 # Leuchtdauer ist schon abgelaufen, nur die Bewegung hielt noch
                 jobs += self._end(zone)
         self._schedule(jobs)
@@ -265,10 +291,20 @@ class MotionController:
     @callback
     def _lux_changed(self, event: Event) -> None:
         """Wird es während einer Bewegung dunkel, geht das Licht noch an."""
+        self._try_again(event.data["entity_id"], "lux")
+
+    @callback
+    def _blocker_changed(self, event: Event) -> None:
+        """Endet die Sperre während einer Bewegung, geht das Licht noch an."""
+        self._try_again(event.data["entity_id"], "blocker")
+        self.manager.notify()
+
+    @callback
+    def _try_again(self, eid: str, source: str) -> None:
         jobs: list[Any] = []
         for zone in self.zones.values():
             if (
-                zone.lux == event.data["entity_id"]
+                getattr(zone, source) == eid
                 and not zone.active
                 and self._moving(zone)
             ):
@@ -290,7 +326,7 @@ class MotionController:
 
     def _begin(self, zone: Zone) -> list[Any]:
         """Bewegung beginnt."""
-        if not self._usable(zone):
+        if not self._usable(zone) or self._blocked(zone):
             return []
         if zone.active:
             self._cancel(zone)
@@ -307,7 +343,7 @@ class MotionController:
             if state is None or state.state == STATE_UNAVAILABLE:
                 continue
             hold = self.held.get(eid)
-            if state.state != STATE_ON:
+            if not self.manager.is_lit(eid):
                 self._hold(eid, zone, None)
             elif hold:
                 known = zone.id in hold["zones"]
@@ -332,7 +368,8 @@ class MotionController:
             zone.cancel = None
             zone.until = None
             # Wird noch Bewegung gemeldet, endet das Licht erst mit ihr.
-            self._schedule([] if self._moving(zone) else self._end(zone))
+            keep = self._moving(zone) and not self._blocked(zone)
+            self._schedule([] if keep else self._end(zone))
 
         if not delay:
             return
@@ -365,9 +402,9 @@ class MotionController:
         zones = [z for z in self.held.get(eid, {}).get("zones", []) if z != zone.id]
         self.held[eid] = {"prev": prev, "zones": [*zones, zone.id]}
 
-    async def _light_up(self, eid: str, zone: Zone) -> None:
+    async def _light_up(self, eid: str, zone: Zone, *, soft: bool = True) -> None:
         light = zone.settings["slots"][zone.slot or self.slot_of(zone)]["light"]
-        await self._send(eid, True, self.manager.light_data(eid, light))
+        await self._send(eid, True, self.manager.light_data(eid, light), soft=soft)
 
     async def _give_back(self, eid: str, prev: dict[str, Any] | None) -> None:
         """Vorherigen Zustand herstellen: aus oder das Licht davor."""
@@ -379,9 +416,13 @@ class MotionController:
         if prev and state is not None and state.state == STATE_ON:
             await self._send(eid, True, prev)
 
-    async def _send(self, eid: str, turn_on: bool, data: dict[str, Any]) -> None:
+    async def _send(
+        self, eid: str, turn_on: bool, data: dict[str, Any], *, soft: bool = True
+    ) -> None:
         try:
-            await self.manager.call(eid, turn_on, data)
+            await self.manager.call(
+                eid, turn_on, data, self.config["fade"] if soft else None
+            )
         except Exception as err:  # noqa: BLE001 - eine Lampe darf andere nicht stoppen
             _LOGGER.warning("%s bei Bewegung nicht geschaltet: %s", eid, err)
 
@@ -433,7 +474,7 @@ class MotionController:
             elif zone.active and relight:
                 # Leuchtet es gerade, ist die neue Einstellung sofort zu sehen.
                 jobs += [
-                    self._light_up(eid, zone)
+                    self._light_up(eid, zone, soft=False)
                     for eid, hold in self.held.items()
                     if zone.id in hold["zones"]
                     and (state := self.hass.states.get(eid))
@@ -466,7 +507,9 @@ class MotionController:
                 {
                     "id": zone.id,
                     "name": zone.name,
-                    "motion": zone.motion,
+                    "motions": zone.motions,
+                    "blocker": zone.blocker,
+                    "blocked": self._blocked(zone),
                     "lamps": zone.lamps,
                     "lux": zone.lux,
                     "battery": zone.battery,

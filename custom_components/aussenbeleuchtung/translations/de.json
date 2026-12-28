@@ -98,11 +98,13 @@
           "data": {
             "name": "Name",
             "motion": "Bewegung",
+            "motion_extra": "Weitere Bewegungssensoren",
             "lamps": "Lampen"
           },
           "data_description": {
             "motion": "Sensor, der bei Bewegung auf „erkannt“ geht.",
-            "lamps": "Eine oder mehrere Lampen, die dieser Melder schaltet."
+            "lamps": "Eine oder mehrere Lampen, die dieser Melder schaltet.",
+            "motion_extra": "Optional. Meldet einer davon Bewegung, geht das Licht ebenso an."
           }
         },
         "reconfigure": {
@@ -111,11 +113,13 @@
           "data": {
             "name": "Name",
             "motion": "Bewegung",
+            "motion_extra": "Weitere Bewegungssensoren",
             "lamps": "Lampen"
           },
           "data_description": {
             "motion": "Sensor, der bei Bewegung auf „erkannt“ geht.",
-            "lamps": "Eine oder mehrere Lampen, die dieser Melder schaltet."
+            "lamps": "Eine oder mehrere Lampen, die dieser Melder schaltet.",
+            "motion_extra": "Optional. Meldet einer davon Bewegung, geht das Licht ebenso an."
           }
         },
         "sensors": {
@@ -124,11 +128,13 @@
           "data": {
             "lux": "Helligkeit (Lux)",
             "battery": "Batteriestand",
-            "sensitivity": "Bewegungsempfindlichkeit"
+            "sensitivity": "Bewegungsempfindlichkeit",
+            "blocker": "Sperre"
           },
           "data_description": {
             "lux": "Nötig für die Lux-Schwelle.",
-            "sensitivity": "Lässt sich dann direkt im Register „Bewegung“ einstellen."
+            "sensitivity": "Lässt sich dann direkt im Register „Bewegung“ einstellen.",
+            "blocker": "Optional. Solange diese Entität an ist, schaltet der Melder kein Licht ein, zum Beispiel ein Schalter „Gartenparty“. Umkehren lässt sich das im Register „Bewegung“."
           }
         }
       }

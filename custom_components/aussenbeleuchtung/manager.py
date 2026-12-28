@@ -17,19 +17,23 @@ import math
 from typing import Any
 
 from homeassistant.components.light import (
+    ATTR_BRIGHTNESS,
     ATTR_BRIGHTNESS_PCT,
     ATTR_COLOR_TEMP_KELVIN,
     ATTR_MAX_COLOR_TEMP_KELVIN,
     ATTR_MIN_COLOR_TEMP_KELVIN,
     ATTR_RGB_COLOR,
     ATTR_SUPPORTED_COLOR_MODES,
+    ATTR_TRANSITION,
     ColorMode,
+    LightEntityFeature,
     brightness_supported,
     color_supported,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     ATTR_ENTITY_ID,
+    ATTR_SUPPORTED_FEATURES,
     EVENT_CORE_CONFIG_UPDATE,
     SERVICE_TURN_OFF,
     SERVICE_TURN_ON,
@@ -38,6 +42,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_entity_registry_updated_event,
@@ -59,15 +64,24 @@ from .const import (
     MODE_AUTO,
     MODE_OFF,
     MORNING,
+    SIGNAL_UPDATE,
     SLOTS,
     default_circuit,
     default_group,
 )
 from .motion import MotionController
-from .schedule import Window, build_windows, is_on, next_change, resolve_slot
+from .schedule import (
+    Window,
+    build_windows,
+    in_season,
+    is_on,
+    next_change,
+    resolve_slot,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
+_BRIGHTNESS_KEYS = {ATTR_BRIGHTNESS, ATTR_BRIGHTNESS_PCT}
 SAVE_DELAY = 2
 RETRY_DELAY = 60
 
@@ -96,6 +110,8 @@ class LightingManager:
         self._store: Store[dict[str, Any]] = Store(hass, 1, DOMAIN)
         self._lock = asyncio.Lock()
         self._lamp_locks: dict[str, asyncio.Lock] = {}
+        # Lampen, die gerade weich ausgehen, und bis wann
+        self._fading: dict[str, datetime] = {}
         self.motion = MotionController(self)
         self._listeners: set[Callable[[], None]] = set()
         self._unsub: list[Callable[[], None]] = []
@@ -259,6 +275,7 @@ class LightingManager:
         """Oberfläche und Entitäten aktualisieren."""
         for listener in list(self._listeners):
             listener()
+        async_dispatcher_send(self.hass, SIGNAL_UPDATE, self)
 
     # ------------------------------------------------------------ Berechnung
 
@@ -280,7 +297,12 @@ class LightingManager:
     def _windows(self, group: str, eid: str, today: date) -> list[Window]:
         if self._is_disabled(group, eid):
             return []
-        days = [today + timedelta(days=offset) for offset in (-1, 0, 1, 2)]
+        season = self.groups[group].get("season")
+        days = [
+            day
+            for offset in (-1, 0, 1, 2)
+            if in_season(season, day := today + timedelta(days=offset))
+        ]
         return build_windows(
             self._schedule_of(group, eid),
             days,
@@ -387,7 +409,8 @@ class LightingManager:
             else:
                 waits = await self.motion.schedule_off(eid)
             if not waits:
-                await self.call(eid, turn_on, light)
+                fade = None if forced else self.groups[self.group_of(eid)]["fade"]
+                await self.call(eid, turn_on, light, fade)
         except Exception as err:  # noqa: BLE001 - ein Kreis darf andere nicht stoppen
             self._mark_pending(eid, str(err) or type(err).__name__)
             return
@@ -395,15 +418,79 @@ class LightingManager:
         self._pending.discard(eid)
         self._force_off.discard(eid)
 
-    async def call(self, eid: str, turn_on: bool, light: dict[str, Any]) -> None:
-        """Lampe schalten. Befehle an dieselbe Lampe bleiben in Reihenfolge."""
+    async def call(
+        self,
+        eid: str,
+        turn_on: bool,
+        light: dict[str, Any],
+        fade: dict[str, Any] | None = None,
+    ) -> None:
+        """Lampe schalten. Befehle an dieselbe Lampe bleiben in Reihenfolge.
+
+        Mit fade ändert sich nur die Helligkeit weich. Die Farbe wird vorher
+        ohne Übergang gesetzt, bei ausgeschalteter Lampe auf 1 % Helligkeit.
+        """
         async with self._lamp_locks.setdefault(eid, asyncio.Lock()):
-            await self.hass.services.async_call(
-                "light" if light else "homeassistant",
-                SERVICE_TURN_ON if turn_on else SERVICE_TURN_OFF,
-                {ATTR_ENTITY_ID: eid, **light},
-                blocking=True,
-            )
+            seconds = self._fade_seconds(eid, turn_on, light, fade)
+            glowing = self.is_fading(eid) or self.is_lit(eid)
+            self._fading.pop(eid, None)
+            if not seconds:
+                await self._service(eid, turn_on, light)
+                return
+            if not turn_on:
+                await self._service(eid, False, {ATTR_TRANSITION: seconds})
+                # Bis dahin melden manche Lampen noch "an"
+                self._fading[eid] = dt_util.utcnow() + timedelta(seconds=seconds + 2)
+                return
+            level = {k: v for k, v in light.items() if k in _BRIGHTNESS_KEYS}
+            color = {k: v for k, v in light.items() if k not in _BRIGHTNESS_KEYS}
+            if color:
+                start = {} if glowing else {ATTR_BRIGHTNESS_PCT: 1}
+                await self._service(eid, True, {**start, **color, ATTR_TRANSITION: 0})
+            await self._service(eid, True, {**level, ATTR_TRANSITION: seconds})
+
+    async def _service(self, eid: str, turn_on: bool, data: dict[str, Any]) -> None:
+        await self.hass.services.async_call(
+            "light" if data else "homeassistant",
+            SERVICE_TURN_ON if turn_on else SERVICE_TURN_OFF,
+            {ATTR_ENTITY_ID: eid, **data},
+            blocking=True,
+        )
+
+    def _fade_seconds(
+        self,
+        eid: str,
+        turn_on: bool,
+        light: dict[str, Any],
+        fade: dict[str, Any] | None,
+    ) -> int:
+        """Dauer des Übergangs oder 0, wenn direkt geschaltet wird."""
+        state = self.hass.states.get(eid)
+        if not fade or not fade["enabled"] or not state or not eid.startswith("light."):
+            return 0
+        features = state.attributes.get(ATTR_SUPPORTED_FEATURES) or 0
+        if not features & LightEntityFeature.TRANSITION:
+            return 0
+        if turn_on:
+            return fade["on"] if light.keys() & _BRIGHTNESS_KEYS else 0
+        # Viele Lampen merken sich nach weichem Ausgehen die letzte, sehr geringe
+        # Helligkeit. Kreise mit "Wie zuletzt" gingen danach fast dunkel an.
+        circuit = self.circuits.get(eid) if eid in self.entity_ids else None
+        if circuit and circuit["light"]["brightness"] is None:
+            return 0
+        return fade["off"]
+
+    def is_fading(self, eid: str) -> bool:
+        """Ob die Lampe gerade weich ausgeht."""
+        until = self._fading.get(eid)
+        return until is not None and dt_util.utcnow() < until
+
+    def is_lit(self, eid: str) -> bool:
+        """Ob die Lampe leuchtet und nicht gerade ausgeht."""
+        state = self.hass.states.get(eid)
+        return (
+            state is not None and state.state == STATE_ON and not self.is_fading(eid)
+        )
 
     async def _by_hand(self, eid: str, turn_on: bool) -> None:
         self.motion.release(eid)
@@ -447,7 +534,7 @@ class LightingManager:
             for eid in self.members[group]
             if (state := self.hass.states.get(eid))
             and state.state != STATE_UNAVAILABLE
-            and not (turn_on and state.state == STATE_ON)
+            and not (turn_on and self.is_lit(eid))
         ]
         results = await asyncio.gather(
             *(self._by_hand(eid, turn_on) for eid in targets), return_exceptions=True
@@ -643,6 +730,9 @@ class LightingManager:
                     "soc_enabled": config["soc_enabled"],
                     "soc_min": config["soc_min"],
                     "schedule": config["schedule"],
+                    "fade": config["fade"],
+                    "season": config.get("season"),
+                    "paused": not in_season(config.get("season"), today),
                     "preview": self._preview(config["schedule"], today),
                     "next": upcoming and {**upcoming, "at": upcoming["at"].isoformat()},
                     "circuits": circuits,

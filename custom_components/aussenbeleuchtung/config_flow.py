@@ -24,6 +24,8 @@ from homeassistant.helpers.selector import (
 
 from .const import (
     CONF_BATTERY,
+    CONF_BLOCKER,
+    CONF_EXTRA_MOTION,
     CONF_LAMPS,
     CONF_LUX,
     CONF_MOTION,
@@ -59,6 +61,11 @@ MOTION_SCHEMA = vol.Schema(
         vol.Required(CONF_MOTION): EntitySelector(
             EntitySelectorConfig(domain=["binary_sensor", "input_boolean"])
         ),
+        vol.Optional(CONF_EXTRA_MOTION): EntitySelector(
+            EntitySelectorConfig(
+                domain=["binary_sensor", "input_boolean"], multiple=True
+            )
+        ),
         vol.Required(CONF_LAMPS): _LIGHTS,
     }
 )
@@ -73,6 +80,19 @@ SENSORS_SCHEMA = vol.Schema(
         vol.Optional(CONF_SENSITIVITY): EntitySelector(
             EntitySelectorConfig(
                 domain=["select", "number", "input_select", "input_number", "sensor"]
+            )
+        ),
+        vol.Optional(CONF_BLOCKER): EntitySelector(
+            EntitySelectorConfig(
+                domain=[
+                    "input_boolean",
+                    "binary_sensor",
+                    "switch",
+                    "schedule",
+                    "calendar",
+                    "media_player",
+                    "person",
+                ]
             )
         ),
     }
@@ -213,18 +233,24 @@ class MotionSubentryFlow(ConfigSubentryFlow):
         )
         if user_input is None:
             same = subentry and subentry.data[CONF_MOTION] == self._basics[CONF_MOTION]
+            found = _siblings(self.hass, self._basics[CONF_MOTION])
+            if subentry and (blocker := subentry.data.get(CONF_BLOCKER)):
+                found[CONF_BLOCKER] = blocker
             return self.async_show_form(
                 step_id="sensors",
                 data_schema=self.add_suggested_values_to_schema(
                     SENSORS_SCHEMA,
-                    subentry.data
-                    if same
-                    else _siblings(self.hass, self._basics[CONF_MOTION]),
+                    subentry.data if same else found,
                 ),
             )
         title = self._basics[CONF_NAME].strip() or self._basics[CONF_MOTION]
+        main = self._basics[CONF_MOTION]
+        extra = [
+            eid for eid in self._basics.get(CONF_EXTRA_MOTION, []) if eid != main
+        ]
         data = {
-            CONF_MOTION: self._basics[CONF_MOTION],
+            CONF_MOTION: main,
+            **({CONF_EXTRA_MOTION: extra} if extra else {}),
             CONF_LAMPS: self._basics[CONF_LAMPS],
             **user_input,
         }

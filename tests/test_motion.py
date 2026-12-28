@@ -13,7 +13,7 @@ CT = {"supported_color_modes": ["color_temp", "hs"], "min_color_temp_kelvin": 20
 
 class Rig:
     def __init__(self, env): self.env, self.hass, self.calls = env, env.hass, []
-    async def start(self, lamps=("light.m",), circuits=(), lux=LUX, **settings):
+    async def start(self, lamps=("light.m",), circuits=(), lux=LUX, attrs=None, sub_extra=None, **settings):
         h = self.hass
         async def serve(c):
             eid = c.data["entity_id"]; eid = eid if isinstance(eid, str) else eid[0]
@@ -26,10 +26,10 @@ class Rig:
                 if "color_temp_kelvin" in data: attrs |= {"color_temp_kelvin": data["color_temp_kelvin"], "color_mode": "color_temp"}
             h.states.async_set(eid, c.service[5:], attrs)
         for s in ("turn_on", "turn_off"): h.services.async_register("light", s, serve)
-        for e in {*lamps, *circuits}: h.states.async_set(e, "off", CT)
+        for e in {*lamps, *circuits}: h.states.async_set(e, "off", CT | (attrs or {}))
         h.states.async_set(BWM, "off"); h.states.async_set(LUX, "5")
         sub = ConfigSubentry(subentry_id="z1", subentry_type="motion", title="Hof", unique_id=None,
-            data=MappingProxyType({"motion": BWM, "lamps": list(lamps), **({"lux": lux} if lux else {})}))
+            data=MappingProxyType({"motion": BWM, "lamps": list(lamps), **({"lux": lux} if lux else {}), **(sub_extra or {})}))
         e = self.env.entry = MockConfigEntry(domain="aussenbeleuchtung", title="x",
             options={"aussen": list(circuits) or [A[0]], "saison": [], "soc_entity": SOC},
             subentries_data=[sub.as_dict() | {"data": dict(sub.data)}])
@@ -160,6 +160,7 @@ async def test_flow(env):
     r = await sf.async_configure(r["flow_id"], {"name": "Flur", "motion": m, "lamps": []}); assert r["errors"]
     r = await sf.async_configure(r["flow_id"], {"name": "Flur", "motion": m, "lamps": [A[0], A[1]]})
     sug = {str(k): (k.description or {}).get("suggested_value") for k in r["data_schema"].schema}
+    assert sug.pop("blocker") is None
     assert sug == {"lux": "sensor.flur_lux", "battery": "sensor.flur_batt", "sensitivity": "select.flur_motion_sensitivity"}
     r = await sf.async_configure(r["flow_id"], sug); assert r["type"] == "create_entry"
     await h.async_block_till_done()
@@ -172,7 +173,7 @@ async def test_flow(env):
     await h.async_block_till_done()
     n = env.m.motion.zones[z.id]; assert (n.name, n.lamps, n.battery, n.settings["lux_max"]) == ("Diele", [A[2]], None, 9)
     reg.async_update_entity(m, new_entity_id="binary_sensor.neu"); await h.async_block_till_done()
-    assert env.m.motion.zones[z.id].motion == "binary_sensor.neu"
+    assert env.m.motion.zones[z.id].motions == ["binary_sensor.neu"]
 
 async def test_ws(rig, hass_ws_client):
     await rig.start(); ws = await hass_ws_client(rig.hass)

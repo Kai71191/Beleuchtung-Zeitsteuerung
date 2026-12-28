@@ -98,11 +98,13 @@
           "data": {
             "name": "Name",
             "motion": "Motion",
+            "motion_extra": "More motion sensors",
             "lamps": "Lights"
           },
           "data_description": {
             "motion": "Sensor that turns on when motion is detected.",
-            "lamps": "One or more lights controlled by this sensor."
+            "lamps": "One or more lights controlled by this sensor.",
+            "motion_extra": "Optional. Motion on any of them turns the lights on as well."
           }
         },
         "reconfigure": {
@@ -111,11 +113,13 @@
           "data": {
             "name": "Name",
             "motion": "Motion",
+            "motion_extra": "More motion sensors",
             "lamps": "Lights"
           },
           "data_description": {
             "motion": "Sensor that turns on when motion is detected.",
-            "lamps": "One or more lights controlled by this sensor."
+            "lamps": "One or more lights controlled by this sensor.",
+            "motion_extra": "Optional. Motion on any of them turns the lights on as well."
           }
         },
         "sensors": {
@@ -124,11 +128,13 @@
           "data": {
             "lux": "Illuminance (lux)",
             "battery": "Battery level",
-            "sensitivity": "Motion sensitivity"
+            "sensitivity": "Motion sensitivity",
+            "blocker": "Lock"
           },
           "data_description": {
             "lux": "Needed for the lux threshold.",
-            "sensitivity": "Can then be set on the \"Bewegung\" tab."
+            "sensitivity": "Can then be set on the \"Bewegung\" tab.",
+            "blocker": "Optional. While this entity is on, the sensor does not turn on any light. Can be inverted on the \"Bewegung\" tab."
           }
         }
       }

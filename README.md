@@ -8,6 +8,7 @@ Zeitsteuerung für Lampen und Saisonbeleuchtung, dazu Licht über Bewegungsmelde
 - **Bewegung:** Licht bei Bewegung, abhängig von Lux und vier Tageszeiten
 - Helligkeit und Lichtfarbe je Lampe
 - Morgens dunkel lassen, wenn der Batteriespeicher zu leer ist
+- Zeitraum für die Saisonbeleuchtung, Sperre für Bewegungsmelder, weiches Dimmen (alles zunächst aus)
 
 Benötigt Home Assistant 2026.10 oder neuer.
 
@@ -57,6 +58,19 @@ bereich: alle   # oder aussen_bewegung, beide (Lampen Zeit und Saison), aussen (
 - Der Akku wird einmal beim morgendlichen Einschalten geprüft. Ist der Ladestand unbekannt, geht das Licht an.
 - Verpasste Schaltungen (Neustart, Lampe nicht erreichbar) werden nachgeholt.
 
+## Zeitraum für die Saisonbeleuchtung
+
+„Nur in diesem Zeitraum“ im Bereich Saisonbeleuchtung einschalten und Von und Bis wählen (Vorgabe 1. November bis 31. Januar). Der letzte Tag zählt mit, der Zeitraum gilt jedes Jahr. Außerhalb schaltet der Zeitplan nichts ein, „Alle Lampen“ und Schalten von Hand gehen weiterhin.
+
+## Weiches Dimmen
+
+Einstellbar je Bereich (Lampen Zeit, Saison, Bewegung), getrennt für Ein und Aus in Sekunden.
+
+- Weich ändert sich nur die Helligkeit. Die Lichtfarbe wird sofort gesetzt.
+- Die Lampe muss weiche Übergänge unterstützen. Sonst schaltet sie direkt.
+- Bei Lampen Zeit und Saison ist eine feste Helligkeit nötig. Mit „Wie zuletzt“ schaltet die Lampe direkt.
+- Schalten von Hand und die Betriebsart „Aus“ wirken immer sofort.
+
 ## Bewegungsmelder
 
 Hinzufügen: Integration öffnen, „Bewegungsmelder hinzufügen“. Zuerst Name, Bewegungssensor und Lampen wählen, danach optional Lux, Batterie und Empfindlichkeit. Sensoren desselben Geräts sind schon vorausgefüllt. Ändern: Zahnrad am Melder.
@@ -72,6 +86,11 @@ Eingestellt wird im Register „Bewegung“:
 - Ist die Leuchtdauer abgelaufen und wird noch Bewegung erkannt, bleibt das Licht an und geht erst mit dem Ende der Bewegung aus.
 - 0 Minuten: Das Licht geht aus, sobald keine Bewegung mehr erkannt wird.
 - „Leuchtende Lampen anpassen“: Lampen, die schon an sind, wechseln auf das Licht des Melders und danach zurück.
+
+Weitere Sensoren und Sperre (beides optional, über das Zahnrad am Melder):
+
+- **Weitere Bewegungssensoren:** Meldet einer davon Bewegung, geht das Licht an. Es bleibt an, solange noch einer Bewegung meldet. Lux und Batterie kommen weiterhin vom ersten Melder.
+- **Sperre:** Solange die gewählte Entität an ist, schaltet der Melder kein Licht ein. Licht, das schon an ist, geht nach der Leuchtdauer normal aus. Im Register „Bewegung“ lässt sich die Sperre umkehren, zum Beispiel „Sperren bei: Abwesend“.
 
 Zusammen mit dem Zeitplan:
 

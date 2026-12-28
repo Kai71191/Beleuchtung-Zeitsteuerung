@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Any, Final
 
 import voluptuous as vol
 
 DOMAIN: Final = "aussenbeleuchtung"
-VERSION: Final = "1.6.1"
+SIGNAL_UPDATE: Final = f"{DOMAIN}_update"
+VERSION: Final = "1.7.0"
 
 # Sichtbarer Name. Die Kennung DOMAIN bleibt, an ihr hängen Einstellungen,
 # Entitäten und Dashboard-Karten.
@@ -27,10 +29,12 @@ CONF_SOC_ENTITY: Final = "soc_entity"
 # Bewegungsmelder (je Melder ein Untereintrag)
 SUBENTRY_MOTION: Final = "motion"
 CONF_MOTION: Final = "motion"
+CONF_EXTRA_MOTION: Final = "motion_extra"
 CONF_LAMPS: Final = "lamps"
 CONF_LUX: Final = "lux"
 CONF_BATTERY: Final = "battery"
 CONF_SENSITIVITY: Final = "sensitivity"
+CONF_BLOCKER: Final = "blocker"
 DAY_SLOTS: Final = ("early", "noon", "evening", "night")
 
 # Betriebsart eines Bereichs
@@ -99,6 +103,33 @@ LIGHT_SCHEMA = vol.Schema(
         ),
     }
 )
+
+
+def _month_day(value: str) -> str:
+    """Tag im Jahr als MM-TT; der 29. Februar ist erlaubt."""
+    try:
+        month, day = (int(part) for part in value.split("-"))
+        return date(2000, month, day).strftime("%m-%d")
+    except (AttributeError, ValueError) as err:
+        raise vol.Invalid("Datum muss MM-TT sein") from err
+
+
+SEASON_SCHEMA = vol.Schema(
+    {
+        vol.Required("enabled"): bool,
+        vol.Required("start"): _month_day,
+        vol.Required("end"): _month_day,
+    }
+)
+_SECONDS = vol.All(vol.Coerce(int), vol.Range(min=0, max=300))
+FADE_SCHEMA = vol.Schema(
+    {
+        vol.Required("enabled"): bool,
+        vol.Required("on"): _SECONDS,
+        vol.Required("off"): _SECONDS,
+    }
+)
+
 STARTS_SCHEMA = vol.Schema({vol.Required(slot): TIME for slot in DAY_SLOTS})
 DAY_SLOTS_SCHEMA = vol.Schema(
     {
@@ -125,6 +156,7 @@ def default_motion() -> dict[str, Any]:
             "evening": "17:00",
             "night": "22:00",
         },
+        "fade": {"enabled": False, "on": 1, "off": 5},
     }
 
 
@@ -142,6 +174,8 @@ def default_zone() -> dict[str, Any]:
         "lux_max": 40,
         "adjust": False,
         "starts": None,
+        # Sperre gilt, wenn die gewählte Entität an ("on") oder aus ("off") ist
+        "block_when": "on",
         "slots": {
             slot: {
                 "enabled": True,
@@ -174,12 +208,16 @@ def default_schedule() -> dict[str, Any]:
 
 def default_group(group: str) -> dict[str, Any]:
     """Startwerte eines Bereichs."""
-    return {
+    config = {
         "mode": MODE_AUTO,
         "soc_enabled": group == GROUP_OUTDOOR,
         "soc_min": 30,
         "schedule": default_schedule(),
+        "fade": {"enabled": False, "on": 3, "off": 5},
     }
+    if group == GROUP_SEASON:
+        config["season"] = {"enabled": False, "start": "11-01", "end": "01-31"}
+    return config
 
 
 def default_circuit() -> dict[str, Any]:
