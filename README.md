@@ -142,6 +142,10 @@ Alle Lampen, Betriebsart (`auto`/`off`), nächste Schaltung und, falls ein Lades
 
 Bewegungsmelder: Betriebsart für alle sowie „Licht bei Bewegung“ und „Dauerlicht“ je Melder.
 
+## Schreibvorgänge
+
+Einstellungen liegen in einer kleinen Datei unter `.storage` und werden nur bei Änderungen gesichert. Letzte Bewegung und Schaltzustände werden höchstens alle 5 Minuten und beim Beenden von Home Assistant geschrieben. Lux- und Akku-Werte speichert die Integration nicht.
+
 ## Tests
 
 ```

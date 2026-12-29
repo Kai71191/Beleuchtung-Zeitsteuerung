@@ -12,6 +12,7 @@ import asyncio
 from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from datetime import date, datetime, timedelta
+import json
 import logging
 import math
 from typing import Any
@@ -83,7 +84,10 @@ from .schedule import (
 _LOGGER = logging.getLogger(__name__)
 
 _BRIGHTNESS_KEYS = {ATTR_BRIGHTNESS, ATTR_BRIGHTNESS_PCT}
+# Einstellungen werden gleich gesichert, Laufzeitdaten (letzte Bewegung,
+# Schaltzustände) höchstens alle 5 Minuten und beim Beenden von HA.
 SAVE_DELAY = 2
+STATE_SAVE_DELAY = 300
 RETRY_DELAY = 60
 
 type LightingConfigEntry = ConfigEntry[LightingManager]
@@ -110,6 +114,9 @@ class LightingManager:
         self._force_off: set[str] = set()
         self._store: Store[dict[str, Any]] = Store(hass, 1, DOMAIN)
         self._lock = asyncio.Lock()
+        # Inhalt der Datei als (Einstellungen, Laufzeitdaten)
+        self._saved: tuple[str, str] = ("", "")
+        self._save_pending = False
         self._lamp_locks: dict[str, asyncio.Lock] = {}
         # Lampen, die gerade weich ausgehen, und bis wann
         self._fading: dict[str, datetime] = {}
@@ -149,6 +156,7 @@ class LightingManager:
         self._soc = {k: v for k, v in self._soc.items() if k in known}
         for eid in known:
             self.circuits[eid] = default_circuit() | self.circuits.get(eid, {})
+        self._saved = self._fingerprint()
 
         if self.entity_ids:
             self._unsub.append(
@@ -192,7 +200,8 @@ class LightingManager:
         self._cancel_timers()
         # Einen laufenden Schaltvorgang noch zu Ende führen
         async with self._lock:
-            await self._store.async_save(self._data_to_save())
+            if self._save_pending or self._fingerprint() != self._saved:
+                await self._store.async_save(self._data_to_save())
 
     def _cancel_timers(self) -> None:
         for name in ("_unsub_timer", "_unsub_retry"):
@@ -202,6 +211,19 @@ class LightingManager:
 
     @callback
     def _data_to_save(self) -> dict[str, Any]:
+        self._saved = self._fingerprint()
+        self._save_pending = False
+        return self._data()
+
+    def _fingerprint(self) -> tuple[str, str]:
+        """Zum Vergleich, ob es überhaupt etwas zu sichern gibt."""
+        data = self._data()
+        motion = data["motion"]
+        settings = [data["groups"], data["circuits"], motion["config"], motion["zones"]]
+        state = [data["applied"], data["soc"], motion["held"], motion["last_motion"]]
+        return json.dumps(settings, sort_keys=True), json.dumps(state, sort_keys=True)
+
+    def _data(self) -> dict[str, Any]:
         return {
             "groups": self.groups,
             "circuits": self.circuits,
@@ -212,8 +234,14 @@ class LightingManager:
 
     @callback
     def save(self) -> None:
-        """Stand verzögert sichern."""
-        self._store.async_delay_save(self._data_to_save, SAVE_DELAY)
+        """Stand sichern, aber nur wenn sich etwas geändert hat."""
+        settings, state = self._fingerprint()
+        if settings != self._saved[0]:
+            self._save_pending = True
+            self._store.async_delay_save(self._data_to_save, SAVE_DELAY)
+        elif state != self._saved[1] and not self._save_pending:
+            self._save_pending = True
+            self._store.async_delay_save(self._data_to_save, STATE_SAVE_DELAY)
 
     # ------------------------------------------------------------ Ereignisse
 
