@@ -47,6 +47,8 @@ type: custom:aussenbeleuchtung-card
 bereich: alle   # oder aussen_bewegung, beide (Lampen Zeit und Saison), aussen (Lampen Zeit), saison, bewegung
 ```
 
+Akku, Zeitraum, weiches Dimmen und die Dauer des Dauerlichts stehen im jeweiligen Register unter „Weitere Einstellungen“. Die Zeile ist zugeklappt und zeigt, was gerade eingeschaltet ist.
+
 ## So wird geschaltet
 
 - Jeder Kreis steht auf „Gemeinsam“, „Eigene Zeiten“ oder „Aus“.
@@ -68,11 +70,11 @@ Unter „Gemeinsame Zeiten“ oder bei einem Kreis mit eigenen Zeiten „Andere 
 
 ## Zeitraum für die Saisonbeleuchtung
 
-„Nur in diesem Zeitraum“ im Bereich Saisonbeleuchtung einschalten und Von und Bis wählen (Vorgabe 1. November bis 31. Januar). Der letzte Tag zählt mit, der Zeitraum gilt jedes Jahr. Außerhalb schaltet der Zeitplan nichts ein, „Alle Lampen“ und Schalten von Hand gehen weiterhin.
+„Nur in diesem Zeitraum“ im Register Saison unter „Weitere Einstellungen“ einschalten und Von und Bis wählen (Vorgabe 1. November bis 31. Januar). Der letzte Tag zählt mit, der Zeitraum gilt jedes Jahr. Außerhalb schaltet der Zeitplan nichts ein, „Alle Lampen“ und Schalten von Hand gehen weiterhin.
 
 ## Weiches Dimmen
 
-Einstellbar je Bereich (Lampen Zeit, Saison, Bewegung), getrennt für Ein und Aus in Sekunden.
+Einstellbar je Bereich (Lampen Zeit, Saison, Bewegung) unter „Weitere Einstellungen“, getrennt für Ein und Aus in Sekunden.
 
 - Weich ändert sich nur die Helligkeit. Die Lichtfarbe wird sofort gesetzt.
 - Die Lampe muss weiche Übergänge unterstützen. Sonst schaltet sie direkt.
@@ -98,7 +100,7 @@ Eingestellt wird im Register „Bewegung“:
 **Dauerlicht:** Der Knopf am Melder schaltet dessen Lampen mit dem Licht der aktuellen Tageszeit ein und lässt sie an. Bewegung, Lux und Sperre spielen dann keine Rolle.
 
 - Beim Ausschalten kehren die Lampen zum Zustand davor zurück. Will der Zeitplan sie gerade an haben, bleiben sie an. Wird noch Bewegung erkannt, läuft die Leuchtdauer normal weiter.
-- Es endet nach 3 Stunden von selbst. Die Dauer ist im Register „Bewegung“ einstellbar und gilt für alle Melder, bei 0 bleibt es an, bis es ausgeschaltet wird. Ein Neustart verlängert die Zeit nicht.
+- Es endet nach 3 Stunden von selbst. Die Dauer ist im Register „Bewegung“ unter „Weitere Einstellungen“ einstellbar und gilt für alle Melder, bei 0 bleibt es an, bis es ausgeschaltet wird. Ein Neustart verlängert die Zeit nicht.
 - Den Melder oder die Bewegungssteuerung auszuschalten beendet es ebenfalls.
 - Als Entität für Taster: `switch.<melder>_dauerlicht`.
 

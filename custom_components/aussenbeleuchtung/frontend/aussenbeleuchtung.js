@@ -179,6 +179,8 @@
     .block { margin-top:18px; }
     .fold { width:100%; display:flex; align-items:center; gap:10px; min-height:44px; }
     .fold strong { flex:1; font-weight:600; font-size:15px; }
+    .more { margin-top:8px; padding-top:8px; border-top:1px solid var(--line); }
+    .fold strong small { display:block; font-weight:400; font-size:14px; line-height:1.4; color:var(--muted); margin-top:2px; }
     .fold .hint { color:var(--accent); font-size:14px; font-weight:500; }
     .summary { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:12px; }
     .summary div { min-width:0; }
@@ -935,6 +937,56 @@
         })
         .join("")}</div>`;
     }
+    /* Selten Gebrauchtes, zugeklappt. Was aktiv ist, steht in der Zeile. */
+    _more(id, active, content) {
+      const key = `${id}:more`;
+      const open = this._open.has(key);
+      return `<div class="more" data-key="more">
+        <button class="fold" data-act="open" data-id="${key}" aria-expanded="${open}">
+          <strong>Weitere Einstellungen<small>${active.filter(Boolean).join(" · ") || "Nichts eingeschaltet"}</small></strong>
+          <span class="hint">${open ? "Schließen" : "Ändern"}</span>
+        </button>
+        ${open ? content : ""}
+      </div>`;
+    }
+    _groupMore(group) {
+      const { soc, soc_entity: sensor } = this._data;
+      const { season } = group;
+      const low = soc !== null && soc < group.soc_min;
+      const battery = low
+        ? `Akku ${Math.round(soc)} %, morgens bleibt es aus`
+        : `Morgens aus unter ${group.soc_min} % Akku`;
+      return this._more(
+        group.id,
+        [
+          season?.enabled && `${dayText(season.start)} bis ${dayText(season.end)}`,
+          sensor && group.soc_enabled && battery,
+          group.fade.enabled && "Weiches Dimmen",
+        ],
+        this._season(group) +
+          this._soc(group) +
+          this._fade(
+            group.id,
+            group.fade,
+            group.circuits.map((c) => c.entity_id),
+            (eid) => !!group.circuits.find((c) => c.entity_id === eid).light.brightness
+          )
+      );
+    }
+    _motionMore(motion) {
+      const hours = motion.permanent_hours;
+      return this._more(
+        "motion",
+        [motion.fade.enabled && "Weiches Dimmen", hours ? `Dauerlicht endet nach ${hours} h` : "Dauerlicht ohne Ende"],
+        `${this._fade("motion", motion.fade, [...new Set(motion.zones.flatMap((z) => z.lamps))], () => true)}
+        <div class="soc" data-key="hours">
+          <div class="txt">Dauerlicht endet nach (Stunden)<span>${
+            hours ? "Ab dem Einschalten." : "Bei 0 bleibt es an, bis du es ausschaltest."
+          }</span></div>
+          ${this._stepper("hours-step", "hours", hours, 1, "Dauerlicht Stunden")}
+        </div>`
+      );
+    }
     _soc(group) {
       if (!this._data.soc_entity) return "";
       const { soc } = this._data;
@@ -1165,14 +1217,7 @@
           </button>
           ${open ? this._times(group.id, group.schedule, group.preview) : ""}
         </div>
-        ${this._season(group)}
-        ${this._soc(group)}
-        ${this._fade(
-          group.id,
-          group.fade,
-          group.circuits.map((c) => c.entity_id),
-          (eid) => !!group.circuits.find((c) => c.entity_id === eid).light.brightness
-        )}
+        ${this._groupMore(group)}
         <div class="list" data-key="list">${group.circuits.map((c) => this._circuit(group, c)).join("")}</div>
       </section>`;
     }
@@ -1425,13 +1470,7 @@
             <strong>Gemeinsame Zeitfenster</strong><span class="hint">${open ? "Schließen" : "Ändern"}</span></button>
           ${open ? this._starts("motion", motion.starts, motion.windows) : ""}
         </div>
-        ${this._fade("motion", motion.fade, [...new Set(motion.zones.flatMap((z) => z.lamps))], () => true)}
-        <div class="soc" data-key="hours">
-          <div class="txt">Dauerlicht endet nach (Stunden)<span>${
-            motion.permanent_hours ? "Ab dem Einschalten." : "Bei 0 bleibt es an, bis du es ausschaltest."
-          }</span></div>
-          ${this._stepper("hours-step", "hours", motion.permanent_hours, 1, "Dauerlicht Stunden")}
-        </div>
+        ${this._motionMore(motion)}
         <div class="list" data-key="list">${motion.zones.map((z) => this._zoneRow(z)).join("")}</div>
       </section>`;
     }
