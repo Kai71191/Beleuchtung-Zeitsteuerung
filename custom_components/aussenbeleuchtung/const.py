@@ -9,7 +9,7 @@ import voluptuous as vol
 
 DOMAIN: Final = "aussenbeleuchtung"
 SIGNAL_UPDATE: Final = f"{DOMAIN}_update"
-VERSION: Final = "1.11.0"
+VERSION: Final = "1.12.0"
 
 # Sichtbarer Name. Die Kennung DOMAIN bleibt, an ihr hängen Einstellungen,
 # Entitäten und Dashboard-Karten.

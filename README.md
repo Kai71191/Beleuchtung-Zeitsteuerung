@@ -95,14 +95,16 @@ Eingestellt wird im Register „Bewegung“:
 - Vier Zeitfenster (Früh, Mittag, Abend, Nacht), gemeinsam für alle oder eigene je Melder. Jedes gilt bis zum Beginn des nächsten.
 - Je Zeitfenster: Licht an oder nicht, Leuchtdauer, Helligkeit und Lichtfarbe.
 - Lux-Schwelle: Geprüft wird nur beim Einschalten. Ist der Wert unbekannt, gilt es als dunkel.
-- Unter jedem Melder steht, wann zuletzt eine Bewegung erkannt wurde, auch wenn dabei kein Licht anging.
+- Beim Melder steht, wann zuletzt eine Bewegung erkannt wurde, auch wenn dabei kein Licht anging.
 - Ohne Lux-Sensor reagiert der Melder nur auf Bewegung.
 - Die Leuchtdauer (Vorgabe 3 Minuten) läuft ab der erkannten Bewegung. Jede neue Erkennung startet sie neu.
 - Ist die Leuchtdauer abgelaufen und wird noch Bewegung erkannt, bleibt das Licht an und geht erst mit dem Ende der Bewegung aus.
 - 0 Minuten: Das Licht geht aus, sobald keine Bewegung mehr erkannt wird.
 - „Leuchtende Lampen anpassen“: Lampen, die schon an sind, wechseln auf das Licht des Melders und danach zurück.
 
-**Dauerlicht:** Der Knopf am Melder schaltet dessen Lampen mit dem Licht der aktuellen Tageszeit ein und lässt sie an. Bewegung, Lux und Sperre spielen dann keine Rolle.
+Jeder Melder ist eine Zeile mit Zustand oder letzter Bewegung und Lux. Eine Batterie unter 20 % wird dort rot angezeigt. Antippen öffnet alle Werte und Einstellungen.
+
+**Dauerlicht:** Der Lampen-Knopf am Melder schaltet dessen Lampen mit dem Licht der aktuellen Tageszeit ein und lässt sie an. Bewegung, Lux und Sperre spielen dann keine Rolle.
 
 - Beim Ausschalten kehren die Lampen zum Zustand davor zurück. Will der Zeitplan sie gerade an haben, bleiben sie an. Wird noch Bewegung erkannt, läuft die Leuchtdauer normal weiter.
 - Es endet nach 3 Stunden von selbst. Die Dauer ist im Register „Bewegung“ unter „Weitere Einstellungen“ einstellbar und gilt für alle Melder, bei 0 bleibt es an, bis es ausgeschaltet wird. Ein Neustart verlängert die Zeit nicht.

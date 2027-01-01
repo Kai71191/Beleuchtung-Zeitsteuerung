@@ -363,13 +363,22 @@ await Promise.race([
     .starts small { display:block; font-size:13px; color:var(--muted); }
     .moving .open > ha-icon { color:var(--accent); }
     .on .open > ha-icon { color:var(--lit); }
-    .meta { display:flex; flex-wrap:wrap; gap:4px 14px; margin:2px 0 0 36px; font-size:13px; color:var(--muted); }
+    .meta { display:flex; flex-wrap:wrap; gap:4px 14px; font-size:14px; color:var(--muted); }
     .meta span { display:inline-flex; align-items:center; gap:4px; }
     .meta ha-icon { --mdc-icon-size:16px; }
-    .lasting { display:inline-flex; align-items:center; gap:8px; min-height:44px; margin:8px 0 0 36px;
+    .lasting { display:inline-flex; align-items:center; gap:8px; min-height:44px; justify-self:start;
       padding:0 16px 0 12px; border-radius:22px; background:var(--soft); color:var(--muted); font-size:15px; font-weight:500; }
     .lasting ha-icon { --mdc-icon-size:20px; }
     .lasting[aria-pressed=true] { background:var(--lit); color:#2a1a00; }
+    .row.slim { padding-top:6px; padding-bottom:6px; }
+    .row.slim .line { gap:4px; }
+    .row.slim .open { min-height:48px; }
+    .row.slim .detail { margin:10px 0 8px; }
+    .row.slim .name .low { display:inline; color:var(--error-color,#db4437); font-weight:500; }
+    .bulb { flex:none; width:44px; height:44px; display:grid; place-items:center; color:var(--muted); }
+    .bulb ha-icon { grid-area:1/1; --mdc-icon-size:22px; }
+    .bulb[aria-pressed=true]::before { content:""; grid-area:1/1; width:36px; height:36px; border-radius:50%; background:var(--lit); }
+    .bulb[aria-pressed=true] { color:#2a1a00; }
     .meta .last { flex-basis:100%; }
     .meta .low { color:var(--error-color,#db4437); font-weight:500; }
     .part { display:grid; gap:12px; }
@@ -1623,6 +1632,30 @@ await Promise.race([
       if (today - at <= 86400000) return `gestern ${time}`;
       return `${this._fmt(iso, { weekday: "short", day: "2-digit", month: "2-digit" })} ${time}`;
     }
+    _battery(zone) {
+      if (!zone.battery) return null;
+      const state = this._hass.states[zone.battery]?.state;
+      const level = this._number(zone.battery);
+      const binary = zone.battery.startsWith("binary_sensor.");
+      const low = binary ? state === "on" : level !== null && level < 20;
+      const text = binary
+        ? low ? "Batterie schwach" : state === "off" ? "Batterie gut" : "Batterie unbekannt"
+        : level === null ? "Batterie unbekannt" : `Batterie ${Math.round(level)} %`;
+      return { low, text };
+    }
+    /* Eine Zeile je Melder: Zustand, Lux und nur eine schwache Batterie */
+    _zoneLine(zone, part) {
+      const status = this._zoneStatus(zone, part);
+      const last = this._lastMotion(zone.last_motion).replace("heute ", "");
+      const parts = [
+        status !== "Keine Bewegung" ? status : zone.last_motion ? `Zuletzt ${last}` : "Noch keine Bewegung",
+      ];
+      const lux = zone.lux ? this._number(zone.lux) : null;
+      if (lux !== null) parts.push(`${Math.round(lux)}\u00a0lx`);
+      const battery = this._battery(zone);
+      const warn = battery?.low ? ` · <span class="low">${battery.text.replace(/ /g, "\u00a0")}</span>` : "";
+      return esc(parts.join(" · ")) + warn;
+    }
     _zoneMeta(zone) {
       const items = [
         `<span class="last"><ha-icon icon="mdi:history"></ha-icon>Letzte Bewegung: ${this._lastMotion(zone.last_motion)}</span>`,
@@ -1631,14 +1664,9 @@ await Promise.race([
         const lux = this._number(zone.lux);
         items.push(`<span><ha-icon icon="mdi:brightness-6"></ha-icon>${lux === null ? "Lux unbekannt" : `${Math.round(lux)} lx`}</span>`);
       }
-      if (zone.battery) {
-        const state = this._hass.states[zone.battery]?.state;
-        const level = this._number(zone.battery);
-        const binary = zone.battery.startsWith("binary_sensor.");
-        const low = binary ? state === "on" : level !== null && level < 20;
-        const text = binary
-          ? low ? "Batterie schwach" : state === "off" ? "Batterie gut" : "Batterie unbekannt"
-          : level === null ? "Batterie unbekannt" : `Batterie ${Math.round(level)} %`;
+      const battery = this._battery(zone);
+      if (battery) {
+        const { low, text } = battery;
         items.push(`<span class="${low ? "low" : ""}"><ha-icon icon="${low ? "mdi:battery-alert-variant-outline" : "mdi:battery"}"></ha-icon>${text}</span>`);
       }
       if (zone.motions.length > 1) {
@@ -1713,7 +1741,12 @@ await Promise.race([
         )
         .join("");
       const range = zone.windows.find((w) => w.slot === part);
+      const usable = this._data.motion.mode !== "off" && zone.enabled;
+      const lasting = `data-act="flip" ${id} data-value="permanent" aria-pressed="${zone.permanent}"`;
+      const bulb = `<ha-icon icon="${zone.permanent ? "mdi:lightbulb-on" : "mdi:lightbulb-on-outline"}"></ha-icon>`;
       const detail = `<div class="detail" data-key="detail">
+        ${this._zoneMeta(zone)}
+        ${usable ? `<button class="lasting" ${lasting}>${bulb}${zone.permanent ? "Dauerlicht an" : "Dauerlicht"}</button>` : ""}
         <section class="part" data-key="parts">
           <h3>Licht je Tageszeit</h3>
           <div class="seg full">${tabs}</div>
@@ -1755,20 +1788,15 @@ await Promise.race([
           ${this._admin ? `<button class="link" data-act="edit-zone" ${id}><ha-icon icon="mdi:pencil"></ha-icon>Sensoren, Lampen oder Sperre ändern</button>` : ""}
         </section>
       </div>`;
-      return `<div class="row ${zone.lit ? "on" : moving ? "moving" : ""}" data-key="${esc(zone.id)}">
+      return `<div class="row slim ${zone.lit ? "on" : moving ? "moving" : ""}" data-key="${esc(zone.id)}">
         <div class="line">
           <button class="open" data-act="open" ${id} aria-expanded="${open}">
             <ha-icon icon="${moving ? "mdi:motion-sensor" : "mdi:motion-sensor-off"}"></ha-icon>
-            <span class="name"><b>${esc(zone.name)}</b><span>${esc(this._zoneStatus(zone, now))}</span></span>
+            <span class="name"><b>${esc(zone.name)}</b><span>${this._zoneLine(zone, now)}</span></span>
           </button>
+          ${usable ? `<button class="bulb" data-key="bulb" ${lasting} title="Dauerlicht" aria-label="Dauerlicht ${esc(zone.name)}">${bulb}</button>` : ""}
           ${this._switch("flip", zone.enabled, `${zone.name} aktiv`, `${id} data-value="enabled"`)}
         </div>
-        ${this._zoneMeta(zone)}
-        ${
-          this._data.motion.mode !== "off" && zone.enabled
-            ? `<button class="lasting" data-act="flip" ${id} data-value="permanent" aria-pressed="${zone.permanent}"><ha-icon icon="${zone.permanent ? "mdi:lightbulb-on" : "mdi:lightbulb-outline"}"></ha-icon>${zone.permanent ? "Dauerlicht an" : "Dauerlicht"}</button>`
-            : ""
-        }
         ${open ? detail : ""}
       </div>`;
     }
