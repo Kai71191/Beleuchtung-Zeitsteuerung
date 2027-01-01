@@ -86,11 +86,12 @@ async def test_fade_schedule_brightness_only(rig, env):
 async def test_fade_motion_and_return_while_fading(rig, env, freezer):
     await rig.start(attrs=FADE); await rig.mo.async_update({"fade": {"enabled": True, "on": 1, "off": 10}})
     await rig.move(); assert rig.take()[-1] == ("turn_on", "light.m", {"brightness_pct": 100, "transition": 1})
+    async def slow(c): rig.calls.append(("turn_off", "light.m", {k: v for k, v in c.data.items() if k != "entity_id"}))
+    rig.hass.services.async_register("light", "turn_off", slow)               # meldet beim Ausgehen noch "an"
     await rig.move(False); await env.go("2026-12-26T12:03:01"); assert rig.take() == [("turn_off", "light.m", {"transition": 10})]
-    rig.hass.states.async_set("light.m", "on", rig.hass.states.get("light.m").attributes)   # meldet noch "an"
     await env.go("2026-12-26T12:03:05"); await rig.move()
     assert rig.take()[-1] == ("turn_on", "light.m", {"brightness_pct": 100, "transition": 1})
-    await rig.move(False); await env.go("2026-12-26T12:06:10"); assert not rig.on()
+    await rig.move(False); await env.go("2026-12-26T12:06:10"); assert rig.take()[-1] == ("turn_off", "light.m", {"transition": 10})
 
 async def test_real_light_entity_accepts_calls(env):
     log = []

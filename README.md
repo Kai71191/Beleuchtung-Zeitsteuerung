@@ -82,6 +82,7 @@ Unter „Gemeinsame Zeiten“ oder bei einem Kreis mit eigenen Zeiten „Andere 
 Einstellbar je Bereich (Lampen Zeit, Saison, Bewegung) unter „Weitere Einstellungen“, getrennt für Ein und Aus in Sekunden.
 
 - Weich ändert sich nur die Helligkeit. Die Lichtfarbe wird sofort gesetzt.
+- Manche Lampen dimmen beim weichen Ausschalten nur auf 1 % und bleiben an. Deshalb wird danach geprüft und, falls nötig, normal ausgeschaltet.
 - Die Lampe muss weiche Übergänge unterstützen. Sonst schaltet sie direkt.
 - Bei Lampen Zeit und Saison ist eine feste Helligkeit nötig. Mit „Wie zuletzt“ schaltet die Lampe direkt.
 - Schalten von Hand und die Betriebsart „Aus“ wirken immer sofort.

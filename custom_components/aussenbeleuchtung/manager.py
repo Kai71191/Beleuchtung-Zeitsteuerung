@@ -9,9 +9,10 @@ Neustart wird ein verpasster Schaltpunkt deshalb nachgeholt.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Coroutine, Iterable, Mapping
 from copy import deepcopy
 from datetime import date, datetime, timedelta
+from functools import partial
 import json
 import logging
 import math
@@ -86,6 +87,10 @@ _LOGGER = logging.getLogger(__name__)
 _BRIGHTNESS_KEYS = {ATTR_BRIGHTNESS, ATTR_BRIGHTNESS_PCT}
 # Einstellungen werden gleich gesichert, Laufzeitdaten (letzte Bewegung,
 # Schaltzustände) höchstens alle 5 Minuten und beim Beenden von HA.
+# Nach dem Schalten wird geprüft, ob die Lampe wirklich gefolgt ist. Manche
+# dimmen beim weichen Ausschalten nur auf 1 % und bleiben an.
+CHECK_DELAYS = (2, 10, 30)
+DIM_LEVEL = 8  # von 255, etwa 3 %
 SAVE_DELAY = 2
 STATE_SAVE_DELAY = 300
 RETRY_DELAY = 60
@@ -118,8 +123,9 @@ class LightingManager:
         self._saved: tuple[str, str] = ("", "")
         self._save_pending = False
         self._lamp_locks: dict[str, asyncio.Lock] = {}
-        # Lampen, die gerade weich ausgehen, und bis wann
-        self._fading: dict[str, datetime] = {}
+        # Von uns ausgeschaltet: wann und mit welcher Helligkeit davor
+        self._off_sent: dict[str, tuple[datetime, int | None]] = {}
+        self._checks: dict[str, Callable[[], None]] = {}
         self._sun_cache: dict[tuple[str, date], datetime | None] = {}
         self.motion = MotionController(self)
         self._listeners: set[Callable[[], None]] = set()
@@ -198,6 +204,14 @@ class LightingManager:
             unsub()
         self._unsub.clear()
         self._cancel_timers()
+        # Offene Prüfungen vorziehen, sonst bliebe eine Lampe bei 1 % hängen
+        for eid in list(self._checks):
+            self._stop_check(eid)
+            if self.is_leftover(eid):
+                try:
+                    await self._service(eid, False, {})
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning("%s nicht ausgeschaltet: %s", eid, err)
         # Einen laufenden Schaltvorgang noch zu Ende führen
         async with self._lock:
             if self._save_pending or self._fingerprint() != self._saved:
@@ -477,15 +491,20 @@ class LightingManager:
         """
         async with self._lamp_locks.setdefault(eid, asyncio.Lock()):
             seconds = self._fade_seconds(eid, turn_on, light, fade)
-            glowing = self.is_fading(eid) or self.is_lit(eid)
-            self._fading.pop(eid, None)
+            state = self.hass.states.get(eid)
+            glowing = state is not None and state.state == STATE_ON
+            self._stop_check(eid)
+            self._off_sent.pop(eid, None)
+            if not turn_on:
+                before = state.attributes.get(ATTR_BRIGHTNESS) if state else None
+                self._off_sent[eid] = (dt_util.utcnow(), before)
+                await self._service(
+                    eid, False, {ATTR_TRANSITION: seconds} if seconds else {}
+                )
+                self._plan_check(eid, 0, seconds, self._check_off)
+                return
             if not seconds:
                 await self._service(eid, turn_on, light)
-                return
-            if not turn_on:
-                await self._service(eid, False, {ATTR_TRANSITION: seconds})
-                # Bis dahin melden manche Lampen noch "an"
-                self._fading[eid] = dt_util.utcnow() + timedelta(seconds=seconds + 2)
                 return
             level = {k: v for k, v in light.items() if k in _BRIGHTNESS_KEYS}
             color = {k: v for k, v in light.items() if k not in _BRIGHTNESS_KEYS}
@@ -493,6 +512,57 @@ class LightingManager:
                 start = {} if glowing else {ATTR_BRIGHTNESS_PCT: 1}
                 await self._service(eid, True, {**start, **color, ATTR_TRANSITION: 0})
             await self._service(eid, True, {**level, ATTR_TRANSITION: seconds})
+            self._plan_check(eid, 0, seconds, partial(self._check_on, level))
+
+    def _plan_check(
+        self,
+        eid: str,
+        attempt: int,
+        seconds: int,
+        check: Callable[[str, int], Coroutine[Any, Any, None]],
+    ) -> None:
+        @callback
+        def due(_now: datetime) -> None:
+            self._checks.pop(eid, None)
+            self.entry.async_create_task(self.hass, check(eid, attempt))
+
+        self._checks[eid] = async_call_later(
+            self.hass, seconds + CHECK_DELAYS[attempt], due
+        )
+
+    def _stop_check(self, eid: str) -> None:
+        if cancel := self._checks.pop(eid, None):
+            cancel()
+
+    async def _check_off(self, eid: str, attempt: int) -> None:
+        """Ist die Lampe noch an, ohne Übergang ausschalten."""
+        async with self._lamp_locks.setdefault(eid, asyncio.Lock()):
+            # Inzwischen neu geschaltet oder von jemand anderem eingeschaltet
+            if eid in self._checks or not self.is_leftover(eid):
+                return
+            try:
+                await self._service(eid, False, {})
+            except Exception as err:  # noqa: BLE001 - nächster Versuch folgt
+                _LOGGER.debug("%s: Ausschalten wiederholen: %s", eid, err)
+            if attempt + 1 < len(CHECK_DELAYS):
+                self._plan_check(eid, attempt + 1, 0, self._check_off)
+            else:
+                _LOGGER.warning("%s reagiert nicht auf Ausschalten", eid)
+
+    async def _check_on(self, level: dict[str, Any], eid: str, _attempt: int) -> None:
+        """Ist die Lampe beim weichen Einschalten fast dunkel hängen geblieben?"""
+        async with self._lamp_locks.setdefault(eid, asyncio.Lock()):
+            state = self.hass.states.get(eid)
+            if eid in self._checks or state is None or state.state != STATE_ON:
+                return
+            target = level.get(ATTR_BRIGHTNESS, level.get(ATTR_BRIGHTNESS_PCT, 0) * 2.55)
+            now = state.attributes.get(ATTR_BRIGHTNESS)
+            if now is None or now > DIM_LEVEL or target <= DIM_LEVEL:
+                return
+            try:
+                await self._service(eid, True, level)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("%s: Helligkeit nicht gesetzt: %s", eid, err)
 
     async def _service(self, eid: str, turn_on: bool, data: dict[str, Any]) -> None:
         await self.hass.services.async_call(
@@ -525,16 +595,27 @@ class LightingManager:
             return 0
         return fade["off"]
 
-    def is_fading(self, eid: str) -> bool:
-        """Ob die Lampe gerade weich ausgeht."""
-        until = self._fading.get(eid)
-        return until is not None and dt_util.utcnow() < until
+    def is_leftover(self, eid: str) -> bool:
+        """Ob die Lampe nur noch an ist, weil sie unserem Aus nicht gefolgt ist.
+
+        Wer sie danach neu einschaltet oder heller stellt, will sie anhaben.
+        """
+        state, sent = self.hass.states.get(eid), self._off_sent.get(eid)
+        if sent is None or state is None or state.state != STATE_ON:
+            return False
+        when, before = sent
+        if state.last_changed >= when:
+            return False
+        now = state.attributes.get(ATTR_BRIGHTNESS)
+        return before is None or now is None or now <= before
 
     def is_lit(self, eid: str) -> bool:
-        """Ob die Lampe leuchtet und nicht gerade ausgeht."""
+        """Ob die Lampe leuchtet und auch leuchten soll."""
         state = self.hass.states.get(eid)
         return (
-            state is not None and state.state == STATE_ON and not self.is_fading(eid)
+            state is not None
+            and state.state == STATE_ON
+            and not self.is_leftover(eid)
         )
 
     async def _by_hand(self, eid: str, turn_on: bool) -> None:
