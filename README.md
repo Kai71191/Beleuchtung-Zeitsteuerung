@@ -36,7 +36,12 @@ Schalten bisher eigene Automationen oder die Hue-App dieselben Lampen, schalte s
 
 ## Lichtkreise ändern
 
-Lichtkreise später ergänzen oder umsortieren: Integration öffnen und auf das Zahnrad tippen.
+Direkt in der Ansicht, nur für Administratoren:
+
+- **Lampen:** im Register „Lampen Zeit“ oder „Saison“ ganz unten „Lampen hinzufügen oder entfernen“.
+- **Bewegungsmelder:** im Register „Bewegung“ ganz unten „Bewegungsmelder hinzufügen“. Ändern und Löschen: Melder antippen, dann „Sensoren, Lampen oder Sperre ändern“.
+
+Entfernte Lampen behalten ihre Zeiten, falls sie später wieder dazukommen. Den Ladestand-Sensor wählst du unter Geräte & Dienste über das Zahnrad der Integration. Dort lassen sich auch Lampen umsortieren.
 
 ## Bedienung
 
@@ -83,7 +88,7 @@ Einstellbar je Bereich (Lampen Zeit, Saison, Bewegung) unter „Weitere Einstell
 
 ## Bewegungsmelder
 
-Hinzufügen: Integration öffnen, „Bewegungsmelder hinzufügen“. Zuerst Name, Bewegungssensor und Lampen wählen, danach optional Lux, Batterie und Empfindlichkeit. Sensoren desselben Geräts sind schon vorausgefüllt. Ändern: Zahnrad am Melder.
+Hinzufügen: im Register „Bewegung“ ganz unten „Bewegungsmelder hinzufügen“. Zuerst den Bewegungssensor wählen, dann Name und Lampen. Lux, Batterie und Empfindlichkeit desselben Geräts werden automatisch eingetragen. Das geht auch unter Geräte & Dienste auf der Seite der Integration.
 
 Eingestellt wird im Register „Bewegung“:
 
@@ -104,7 +109,7 @@ Eingestellt wird im Register „Bewegung“:
 - Den Melder oder die Bewegungssteuerung auszuschalten beendet es ebenfalls.
 - Als Entität für Taster: `switch.<melder>_dauerlicht`.
 
-Weitere Sensoren und Sperre (beides optional, über das Zahnrad am Melder):
+Weitere Sensoren und Sperre (beides optional, beim Melder unter „Sensoren, Lampen oder Sperre ändern“):
 
 - **Weitere Bewegungssensoren:** Meldet einer davon Bewegung, geht das Licht an. Es bleibt an, solange noch einer Bewegung meldet. Lux und Batterie kommen weiterhin vom ersten Melder.
 - **Sperre:** Solange die gewählte Entität an ist, schaltet der Melder kein Licht ein. Licht, das schon an ist, geht nach der Leuchtdauer normal aus. Im Register „Bewegung“ lässt sich die Sperre umkehren, zum Beispiel „Sperren bei: Abwesend“.

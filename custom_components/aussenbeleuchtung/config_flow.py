@@ -14,8 +14,7 @@ from homeassistant.config_entries import (
     SubentryFlowResult,
 )
 from homeassistant.const import CONF_NAME
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import entity_registry as er
+from homeassistant.core import callback
 from homeassistant.helpers.selector import (
     EntitySelector,
     EntitySelectorConfig,
@@ -32,99 +31,52 @@ from .const import (
     CONF_SENSITIVITY,
     CONF_SOC_ENTITY,
     DOMAIN,
+    DOMAINS,
     GROUP_OUTDOOR,
     GROUP_SEASON,
     NAME,
     SUBENTRY_MOTION,
 )
+from .lookup import siblings
 from .manager import LightingConfigEntry
 
-_LIGHTS = EntitySelector(
-    EntitySelectorConfig(
-        domain=["light", "switch", "input_boolean", "group"],
-        multiple=True,
-        reorder=True,
-    )
-)
+
+def _pick(field: str, *, multiple: bool = False) -> EntitySelector:
+    config = EntitySelectorConfig(domain=DOMAINS[field], multiple=multiple)
+    if field == CONF_LAMPS:
+        config["reorder"] = True
+    return EntitySelector(config)
+
+
+_LIGHTS = _pick(CONF_LAMPS, multiple=True)
 SCHEMA = vol.Schema(
     {
         vol.Optional(GROUP_OUTDOOR, default=[]): _LIGHTS,
         vol.Optional(GROUP_SEASON, default=[]): _LIGHTS,
-        vol.Optional(CONF_SOC_ENTITY): EntitySelector(
-            EntitySelectorConfig(domain=["sensor", "input_number"])
-        ),
+        vol.Optional(CONF_SOC_ENTITY): _pick(CONF_SOC_ENTITY),
     }
 )
 MOTION_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_NAME): TextSelector(),
-        vol.Required(CONF_MOTION): EntitySelector(
-            EntitySelectorConfig(domain=["binary_sensor", "input_boolean"])
-        ),
-        vol.Optional(CONF_EXTRA_MOTION): EntitySelector(
-            EntitySelectorConfig(
-                domain=["binary_sensor", "input_boolean"], multiple=True
-            )
-        ),
+        vol.Required(CONF_MOTION): _pick(CONF_MOTION),
+        vol.Optional(CONF_EXTRA_MOTION): _pick(CONF_EXTRA_MOTION, multiple=True),
         vol.Required(CONF_LAMPS): _LIGHTS,
     }
 )
 SENSORS_SCHEMA = vol.Schema(
     {
-        vol.Optional(CONF_LUX): EntitySelector(
-            EntitySelectorConfig(domain=["sensor", "input_number"])
-        ),
-        vol.Optional(CONF_BATTERY): EntitySelector(
-            EntitySelectorConfig(domain=["sensor", "binary_sensor", "input_number"])
-        ),
-        vol.Optional(CONF_SENSITIVITY): EntitySelector(
-            EntitySelectorConfig(
-                domain=["select", "number", "input_select", "input_number", "sensor"]
-            )
-        ),
-        vol.Optional(CONF_BLOCKER): EntitySelector(
-            EntitySelectorConfig(
-                domain=[
-                    "input_boolean",
-                    "binary_sensor",
-                    "switch",
-                    "schedule",
-                    "calendar",
-                    "media_player",
-                    "person",
-                ]
-            )
-        ),
+        vol.Optional(CONF_LUX): _pick(CONF_LUX),
+        vol.Optional(CONF_BATTERY): _pick(CONF_BATTERY),
+        vol.Optional(CONF_SENSITIVITY): _pick(CONF_SENSITIVITY),
+        vol.Optional(CONF_BLOCKER): _pick(CONF_BLOCKER),
     }
 )
 
 
-def _siblings(hass: HomeAssistant, motion: str) -> dict[str, str]:
-    """Lux, Batterie und Empfindlichkeit am selben Gerät finden."""
-    registry = er.async_get(hass)
-    source = registry.async_get(motion)
-    if source is None or source.device_id is None:
-        return {}
-    found: dict[str, str] = {}
-    for item in er.async_entries_for_device(registry, source.device_id):
-        kind = item.device_class or item.original_device_class
-        text = f"{item.entity_id} {item.original_name} {item.translation_key}".lower()
-        if item.domain == "sensor" and kind == "illuminance":
-            found.setdefault(CONF_LUX, item.entity_id)
-        elif item.domain == "sensor" and kind == "battery":
-            found[CONF_BATTERY] = item.entity_id
-        elif item.domain == "binary_sensor" and kind == "battery":
-            found.setdefault(CONF_BATTERY, item.entity_id)
-        elif item.domain in ("select", "number") and (
-            "sensitiv" in text or "empfindlich" in text
-        ):
-            found.setdefault(CONF_SENSITIVITY, item.entity_id)
-    return found
-
-
-def _check(user_input: dict[str, Any]) -> dict[str, str]:
+def _check(user_input: dict[str, Any], *, required: bool = True) -> dict[str, str]:
     outdoor, season = user_input[GROUP_OUTDOOR], user_input[GROUP_SEASON]
-    if not outdoor and not season:
+    if required and not outdoor and not season:
         return {"base": "no_lights"}
     if len({*outdoor, *season}) < len(outdoor) + len(season):
         return {"base": "duplicate"}
@@ -174,7 +126,7 @@ class LightingOptionsFlow(OptionsFlow):
     ) -> ConfigFlowResult:
         """Auswahl anzeigen."""
         errors: dict[str, str] = {}
-        if user_input is not None and not (errors := _check(user_input)):
+        if user_input is not None and not (errors := _check(user_input, required=False)):
             return self.async_create_entry(data=user_input)
         return self.async_show_form(
             step_id="init",
@@ -233,7 +185,7 @@ class MotionSubentryFlow(ConfigSubentryFlow):
         )
         if user_input is None:
             same = subentry and subentry.data[CONF_MOTION] == self._basics[CONF_MOTION]
-            found = _siblings(self.hass, self._basics[CONF_MOTION])
+            found = siblings(self.hass, self._basics[CONF_MOTION])
             if subentry and (blocker := subentry.data.get(CONF_BLOCKER)):
                 found[CONF_BLOCKER] = blocker
             return self.async_show_form(

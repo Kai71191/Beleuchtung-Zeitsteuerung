@@ -1,4 +1,12 @@
 /* Beleuchtung Zeitsteuerung als Seitenleisten-Ansicht und Dashboard-Karte. */
+
+/* Home Assistant ersetzt beim Start customElements und HTMLElement. Was vorher
+   angemeldet wurde, kennt das Dashboard nicht ("Konfigurationsfehler"). */
+await Promise.race([
+  customElements.whenDefined("home-assistant"),
+  new Promise((resolve) => setTimeout(resolve, 15000)),
+]);
+
 (() => {
   if (customElements.get("aussenbeleuchtung-card")) return;
 
@@ -308,6 +316,46 @@
     .days button { min-height:44px; border-radius:9px; text-align:center; font-size:15px;
       background:var(--soft); color:var(--muted); }
     .days button[aria-pressed=true] { background:var(--accent); color:var(--text-primary-color,#fff); font-weight:600; }
+    .add { width:100%; min-height:52px; padding:0 16px; display:flex; align-items:center; gap:12px;
+      color:var(--accent); font-size:15px; font-weight:500; }
+    .link { min-height:44px; display:flex; align-items:center; gap:10px; color:var(--accent); font-size:15px; font-weight:500; }
+    .empty + .add { margin:8px -16px -12px; width:calc(100% + 32px); }
+
+    dialog { border:0; padding:0; margin:auto; width:min(560px,100vw); max-width:none; height:min(780px,100dvh); max-height:none;
+      color:var(--primary-text-color,#212121); background:var(--card-background-color,#fff); overflow:hidden; }
+    dialog[open] { display:flex; flex-direction:column; }
+    dialog::backdrop { background:rgba(0,0,0,.5); }
+    @media (min-width:600px) { dialog { border-radius:16px; } }
+    dialog header { display:flex; align-items:center; gap:4px; padding:8px 16px 8px 6px;
+      padding-top:max(8px,env(safe-area-inset-top)); border-bottom:1px solid var(--line); }
+    dialog h2 { font-size:18px; }
+    dialog .x { width:44px; height:44px; display:grid; place-items:center; flex:none; }
+    dialog .body { flex:1; min-height:0; display:flex; flex-direction:column; }
+    dialog .search { display:flex; align-items:center; gap:10px; margin:12px 16px 8px; padding:0 12px;
+      border:1px solid var(--line); border-radius:10px; background:var(--soft); color:var(--muted); }
+    dialog .search input { border:0; background:none; padding:0; color:var(--primary-text-color); outline:none; }
+    dialog .search:focus-within { border-color:var(--accent); }
+    dialog .opts { flex:1; overflow-y:auto; overscroll-behavior:contain; padding-bottom:12px; }
+    dialog .opts > .tip, dialog .opts > h4, dialog .opts > .field { margin:12px 16px; }
+    dialog h4 { font-size:14px; color:var(--muted); font-weight:600; margin-bottom:4px; }
+    dialog .opt { width:100%; min-height:56px; padding:8px 16px; display:flex; align-items:center; gap:14px; }
+    dialog .opt > ha-icon { flex:none; color:var(--muted); }
+    dialog .opt > span { flex:1; min-width:0; }
+    dialog .opt b { display:block; font-weight:500; font-size:16px; line-height:1.3; overflow-wrap:anywhere; }
+    dialog .opt small { display:block; font-size:13px; line-height:1.4; color:var(--muted); overflow-wrap:anywhere; }
+    dialog .opt small.set { color:var(--primary-text-color); font-size:14px; }
+    dialog .opt small.need { color:var(--error-color,#db4437); font-size:14px; }
+    dialog .opt[aria-checked=true] .mark { color:var(--accent); }
+    dialog .opt:disabled { opacity:.45; cursor:default; }
+    dialog .opt:focus-visible { outline-offset:-3px; }
+    dialog .error { margin:8px 16px 0; }
+    dialog footer { padding:12px 16px; padding-bottom:max(12px,env(safe-area-inset-bottom)); border-top:1px solid var(--line); }
+    dialog .save { width:100%; min-height:48px; border-radius:10px; text-align:center; font-weight:600;
+      background:var(--accent); color:var(--text-primary-color,#fff); }
+    dialog .save:disabled { opacity:.45; cursor:default; }
+    dialog .del { margin:16px 16px 4px; min-height:44px; padding:0 14px; border-radius:10px; font-weight:500;
+      color:var(--error-color,#db4437); border:1px solid currentColor; }
+    dialog .del.sure { background:var(--error-color,#db4437); color:#fff; }
     .starts { display:grid; gap:8px; margin-top:12px; }
     .starts div { display:grid; grid-template-columns:12px minmax(0,1fr) 124px; gap:10px; align-items:center; }
     .starts i { width:12px; height:12px; border-radius:50%; box-shadow:0 0 0 1px var(--line); }
@@ -334,11 +382,275 @@
     .pair .exact::-webkit-inner-spin-button { display:none; }
     .seg .now::after { content:""; display:block; width:5px; height:5px; border-radius:50%;
       background:var(--lit); margin:1px auto -6px; }
-    .steps { margin:0; padding-left:20px; color:var(--muted); line-height:1.6; }
     @container (min-width:1240px) {
       .wrap.two .slots { grid-template-columns:1fr 1fr; gap:24px; }
     }
   `;
+
+  /* ------------------------------------------ Lampen und Melder verwalten */
+  const LAMPS = ["light", "switch", "input_boolean", "group"];
+  const MOTION = ["motion", "occupancy", "presence", "moving"];
+  const cls = (state) => state.attributes.device_class;
+  /* fits: was ohne Suche angezeigt wird; gesucht wird in allen domains */
+  const FIELDS = {
+    lamps: { name: "Lampen", many: true, domains: LAMPS, fits: () => true, main: true },
+    motion: { name: "Bewegungssensor", domains: ["binary_sensor", "input_boolean"], fits: (s) => MOTION.includes(cls(s)) },
+    motion_extra: { name: "Weitere Bewegungssensoren", many: true, optional: true,
+      domains: ["binary_sensor", "input_boolean"], fits: (s) => MOTION.includes(cls(s)) },
+    lux: { name: "Helligkeit (Lux)", optional: true, domains: ["sensor", "input_number"], fits: (s) => cls(s) === "illuminance" },
+    battery: { name: "Batteriestand", optional: true, domains: ["sensor", "binary_sensor", "input_number"], fits: (s) => cls(s) === "battery" },
+    sensitivity: { name: "Empfindlichkeit", optional: true, domains: ["select", "number", "input_select", "input_number", "sensor"],
+      fits: (s, id) => /sensitiv|empfindlich/i.test(`${id} ${s.attributes.friendly_name}`) },
+    blocker: { name: "Sperre", optional: true, main: true,
+      domains: ["input_boolean", "binary_sensor", "switch", "schedule", "calendar", "media_player", "person"],
+      fits: (s, id) => /^(input_boolean|schedule|person|calendar)\./.test(id) },
+  };
+  const MAX_ROWS = 80;
+
+  class Editor {
+    constructor(card) {
+      this.card = card;
+      this.el = document.createElement("dialog");
+      card.shadowRoot.append(this.el);
+      // Eingaben im Dialog gehen die Karte dahinter nichts an.
+      for (const type of ["click", "input", "change", "focusout"]) {
+        this.el.addEventListener(type, (ev) => {
+          ev.stopPropagation();
+          if (type === "click") this._click(ev);
+          if (type === "input") this._input(ev);
+        });
+      }
+      this.el.addEventListener("cancel", (ev) => {
+        ev.preventDefault();
+        this._back();
+      });
+    }
+    get hass() { return this.card._hass; }
+
+    openLamps(group) {
+      const sel = group.circuits.map((c) => c.entity_id);
+      this._show({ kind: "lamps", group, pick: this._picker("lamps", sel) });
+    }
+    openZone(zone) {
+      const form = zone
+        ? {
+            name: zone.name, motion: zone.motions[0], motion_extra: zone.motions.slice(1), lamps: [...zone.lamps],
+            lux: zone.lux, battery: zone.battery, sensitivity: zone.sensitivity, blocker: zone.blocker,
+          }
+        : { name: "", motion: null, motion_extra: [], lamps: [], lux: null, battery: null, sensitivity: null, blocker: null };
+      this._show({ kind: "zone", zone, form, pick: null });
+    }
+    _show(state) {
+      this.card._flush();
+      this.state = { error: null, busy: false, ask: false, ...state };
+      this.el.replaceChildren();
+      this.render();
+      this.el.showModal();
+    }
+    close() {
+      this.state = null;
+      if (this.el.open) this.el.close();
+    }
+    _back() {
+      if (this.state?.busy) return;
+      if (this.state?.kind === "zone" && this.state.pick) {
+        this.state.pick = null;
+        this.render();
+      } else this.close();
+    }
+    _picker(field, sel) {
+      // Ausgewähltes steht beim Öffnen oben und springt danach nicht mehr.
+      return { field, sel: [...sel], top: new Set(sel), q: "" };
+    }
+
+    _place(eid) {
+      const { entities = {}, devices = {}, areas = {} } = this.hass;
+      const item = entities[eid];
+      return areas[item?.area_id || devices[item?.device_id]?.area_id]?.name || "";
+    }
+    _taken(eid) {
+      if (this.state.kind !== "lamps") return "";
+      const other = this.card._server.groups.find(
+        (g) => g.id !== this.state.group.id && g.circuits.some((c) => c.entity_id === eid)
+      );
+      return other ? `Schon bei ${TABS[other.id].name}` : "";
+    }
+    _candidates({ field, sel, top, q }) {
+      const rule = FIELDS[field];
+      const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+      const rows = [];
+      for (const [eid, state] of Object.entries(this.hass.states)) {
+        if (!rule.domains.includes(eid.split(".")[0])) continue;
+        const item = this.hass.entities?.[eid];
+        const chosen = sel.includes(eid) || top.has(eid);
+        if (!chosen) {
+          if (item?.hidden) continue;
+          // Eigene Schalter und Gerätekonfiguration sind keine Lampen
+          if (rule.main && (item?.platform === DOMAIN || item?.entity_category)) continue;
+          if (field === "motion_extra" && eid === this.state.form.motion) continue;
+          if (!words.length && !rule.fits(state, eid)) continue;
+        }
+        const name = this.card._nameOf(eid);
+        const place = this._place(eid);
+        const text = `${name} ${eid} ${place}`.toLowerCase();
+        if (words.every((w) => text.includes(w))) rows.push({ eid, name, place, state });
+      }
+      if (!words.length) {
+        // Gelöschte Entitäten zeigen, damit man sie entfernen kann
+        for (const eid of sel) {
+          if (!this.hass.states[eid]) rows.push({ eid, name: eid, place: "Nicht gefunden" });
+        }
+      }
+      const rank = (r) => (top.has(r.eid) ? 0 : field === "lamps" && !r.eid.startsWith("light.") ? 2 : 1);
+      return rows.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name, "de"));
+    }
+
+    _pickHtml(pick) {
+      const rule = FIELDS[pick.field];
+      const rows = this._candidates(pick);
+      const list = rows.slice(0, MAX_ROWS).map(({ eid, name, place, state }) => {
+        const on = pick.sel.includes(eid);
+        const taken = this._taken(eid);
+        const icon = state?.attributes.icon || { light: "mdi:lightbulb", switch: "mdi:toggle-switch-outline", binary_sensor: "mdi:motion-sensor", sensor: "mdi:eye" }[eid.split(".")[0]] || "mdi:shape-outline";
+        const mark = rule.many
+          ? on ? "mdi:checkbox-marked" : "mdi:checkbox-blank-outline"
+          : on ? "mdi:radiobox-marked" : "mdi:radiobox-blank";
+        return `<button class="opt" data-key="${esc(eid)}" data-do="toggle" data-value="${esc(eid)}" role="${rule.many ? "checkbox" : "radio"}" aria-checked="${on}" ${taken ? "disabled" : ""}>
+          <ha-icon icon="${esc(icon)}"></ha-icon>
+          <span><b>${esc(name)}</b><small>${esc([taken || place, eid].filter(Boolean).join(" · "))}</small></span>
+          <ha-icon class="mark" icon="${mark}"></ha-icon></button>`;
+      });
+      const more = rows.length > MAX_ROWS ? `<p class="tip">${rows.length - MAX_ROWS} weitere. Nutze die Suche.</p>` : "";
+      const none = rows.length ? "" : `<p class="tip">${pick.q ? "Nichts gefunden." : "Keine passende Entität erkannt. Suche nach dem Namen."}</p>`;
+      const clear = rule.optional && !rule.many && !pick.q
+        ? `<button class="opt" data-key="-" data-do="clear" role="radio" aria-checked="${!pick.sel.length}"><ha-icon icon="mdi:minus-circle-outline"></ha-icon><span><b>Keine Auswahl</b></span><ha-icon class="mark" icon="${pick.sel.length ? "mdi:radiobox-blank" : "mdi:radiobox-marked"}"></ha-icon></button>`
+        : "";
+      return `<div class="search"><ha-icon icon="mdi:magnify"></ha-icon><input type="search" data-do="q" value="${esc(pick.q)}" placeholder="Name oder Raum suchen" aria-label="Suchen"></div>
+        <div class="opts" data-key="opts-${pick.field}">${clear}${list.join("")}${none}${more}</div>`;
+    }
+    _formHtml() {
+      const { form } = this.state;
+      const row = (field, hint) => {
+        const rule = FIELDS[field];
+        const value = [form[field]].flat().filter(Boolean);
+        const text = value.length ? value.map((eid) => this.card._nameOf(eid)).join(", ") : rule.optional ? "Keine Auswahl" : "Bitte wählen";
+        return `<button class="opt pickrow" data-key="${field}" data-do="pick" data-value="${field}">
+          <span><b>${rule.name}</b><small class="${value.length ? "set" : rule.optional ? "" : "need"}">${esc(text)}</small>${hint ? `<small>${hint}</small>` : ""}</span>
+          <ha-icon icon="mdi:chevron-right"></ha-icon></button>`;
+      };
+      return `<div class="opts" data-key="form">
+        ${row("motion")}
+        <div class="field"><label>Name</label><input type="text" maxlength="60" data-do="name" value="${esc(form.name)}" placeholder="zum Beispiel Hof" aria-label="Name"></div>
+        ${row("lamps")}
+        <h4>Optional</h4>
+        ${row("lux", "Nötig für „Nur bei Dunkelheit“.")}${row("battery")}${row("sensitivity")}${row("motion_extra")}
+        ${row("blocker", "Solange sie an ist, geht bei Bewegung kein Licht an.")}
+        ${this.state.zone ? `<button class="del ${this.state.ask ? "sure" : ""}" data-do="delete">${this.state.ask ? "Wirklich löschen? Nochmal tippen" : "Bewegungsmelder löschen"}</button>` : ""}
+      </div>`;
+    }
+    render() {
+      const { state } = this;
+      if (!state) return;
+      const { pick, kind, form, busy } = state;
+      const sub = kind === "zone" && pick;
+      const title = sub
+        ? FIELDS[pick.field].name
+        : kind === "lamps"
+          ? `Lampen für „${state.group.name}“`
+          : state.zone ? "Bewegungsmelder ändern" : "Bewegungsmelder hinzufügen";
+      const ready = kind === "lamps" || sub || (form.name.trim() && form.motion && form.lamps.length);
+      const count = pick && FIELDS[pick.field].many ? ` (${pick.sel.length})` : "";
+      const save = sub ? `Übernehmen${count}` : busy ? "Wird gespeichert …" : `Speichern${count}`;
+      const html = `<header><button class="x" data-do="back" aria-label="${sub ? "Zurück" : "Schließen"}"><ha-icon icon="${sub ? "mdi:arrow-left" : "mdi:close"}"></ha-icon></button><h2>${esc(title)}</h2></header>
+        <div class="body" data-key="${sub || kind === "lamps" ? `pick-${pick.field}` : "form"}">${pick ? this._pickHtml(pick) : this._formHtml()}</div>
+        ${state.error ? `<p class="error" role="alert">${esc(state.error)}</p>` : ""}
+        ${sub && !FIELDS[pick.field].many ? "" : `<footer><button class="save" data-do="save" ${ready && !busy ? "" : "disabled"}>${save}</button></footer>`}`;
+      const next = document.createElement("div");
+      next.innerHTML = html;
+      morph(this.el, next, this.card.shadowRoot.activeElement);
+    }
+
+    _input(ev) {
+      const { do: what } = ev.target.dataset;
+      if (what === "q") this.state.pick.q = ev.target.value;
+      else if (what === "name") this.state.form.name = ev.target.value;
+      else return;
+      this.render();
+    }
+    _click(ev) {
+      const el = ev.target.closest("[data-do]");
+      const { state } = this;
+      if (!el || el.disabled || !state || state.busy) return;
+      const { do: what, value } = el.dataset;
+      const { pick } = state;
+      if (what !== "delete") state.ask = false;
+      if (what === "back") return void this._back();
+      if (what === "pick") {
+        state.pick = this._picker(value, [state.form[value]].flat().filter(Boolean));
+      } else if (what === "clear") {
+        state.form[pick.field] = null;
+        state.pick = null;
+      } else if (what === "toggle") {
+        if (FIELDS[pick.field].many) {
+          pick.sel = pick.sel.includes(value) ? pick.sel.filter((e) => e !== value) : [...pick.sel, value];
+        } else {
+          state.form[pick.field] = value;
+          state.pick = null;
+          if (pick.field === "motion") this._suggest(value);
+        }
+      } else if (what === "save") {
+        if (state.kind === "zone" && pick) {
+          state.form[pick.field] = pick.sel;
+          state.pick = null;
+        } else return void this._save();
+      } else if (what === "delete") {
+        if (state.ask) return void this._send({ type: `${DOMAIN}/remove_zone`, zone: state.zone.id });
+        state.ask = true;
+      }
+      this.render();
+    }
+    /* Passende Werte desselben Geräts eintragen, Name vorschlagen */
+    async _suggest(motion) {
+      const { state } = this;
+      const { form } = state;
+      if (!form.name.trim()) {
+        const name = this.card._nameOf(motion).replace(/[\s_-]*(bewegung(ssensor|smelder)?|motion|occupancy|anwesenheit|presence)\s*$/i, "");
+        form.name = name.trim() || this._place(motion);
+      }
+      form.motion_extra = form.motion_extra.filter((e) => e !== motion);
+      this.render();
+      try {
+        Object.assign(form, await this.hass.callWS({ type: `${DOMAIN}/suggest`, motion }));
+      } catch (err) {
+        // Ohne Vorschlag wählt man die Sensoren selbst
+      }
+      if (this.state === state) this.render();
+    }
+    _save() {
+      const { kind, group, form, pick, zone } = this.state;
+      if (kind === "lamps") {
+        return this._send({ type: `${DOMAIN}/set_lamps`, group: group.id, entity_ids: pick.sel });
+      }
+      const data = Object.fromEntries(Object.entries(form).filter(([, v]) => (Array.isArray(v) ? v.length : v)));
+      return this._send({ type: `${DOMAIN}/save_zone`, ...data, ...(zone ? { zone: zone.id } : {}) });
+    }
+    async _send(message) {
+      const { state } = this;
+      state.busy = true;
+      state.error = null;
+      this.render();
+      try {
+        const result = await this.hass.callWS(message);
+        // Neuen Melder gleich aufklappen, damit man sein Licht einstellen kann
+        if (result?.zone) this.card._open.add(result.zone);
+        this.close();
+      } catch (err) {
+        state.busy = false;
+        state.error = `Nicht gespeichert: ${err?.message || err}`;
+        this.render();
+      }
+    }
+  }
 
   class LightingCard extends HTMLElement {
     constructor() {
@@ -360,6 +672,7 @@
       const root = this.shadowRoot;
       root.innerHTML = `<style>${STYLE}</style><div class="wrap"></div>`;
       this._root = root.querySelector(".wrap");
+      this._editor = new Editor(this);
       root.addEventListener("click", (ev) => this._onClick(ev));
       root.addEventListener("input", (ev) => this._onInput(ev));
       root.addEventListener("change", (ev) => this._onChange(ev));
@@ -412,6 +725,7 @@
       this._resize.disconnect();
       this._flush();
       this._unsubscribe();
+      this._editor.close();
     }
 
     async _subscribe() {
@@ -623,6 +937,10 @@
       } else if (act === "lamp") {
         const on = this._hass.states[id]?.state === "on";
         this._switchLamp(id, !on);
+      } else if (act === "edit-lamps") {
+        this._editor.openLamps(this._scope(id));
+      } else if (act === "edit-zone") {
+        this._editor.openZone(id ? this._zone(id) : null);
       } else if (act === "all") {
         this._switchAll(id, el.getAttribute("aria-checked") !== "true");
       } else if (act === "fix-brightness") {
@@ -1176,7 +1494,22 @@
         ${this._switch("all", lit > 0, `Alle Lampen ${group.name} schalten`, `data-id="${group.id}" ${ready ? "" : "disabled"}`, "lamp")}
       </div>`;
     }
+    get _admin() {
+      return !!this._hass.user?.is_admin;
+    }
+    _addLamps(group, text) {
+      if (!this._admin) return "";
+      return `<button class="add" data-key="add" data-act="edit-lamps" data-id="${group.id}"><ha-icon icon="mdi:plus"></ha-icon>${text}</button>`;
+    }
+    _addZone() {
+      if (!this._admin) return "";
+      return `<button class="add" data-key="add" data-act="edit-zone" data-id=""><ha-icon icon="mdi:plus"></ha-icon>Bewegungsmelder hinzufügen</button>`;
+    }
     _group(group) {
+      if (!group.circuits.length) {
+        return `<section class="card" data-key="${group.id}"><h2>${esc(group.name)}</h2>
+          <p class="empty" style="margin-top:8px">Noch keine Lampen ausgewählt.</p>${this._addLamps(group, "Lampen hinzufügen")}</section>`;
+      }
       const off = group.mode === "off";
       const next = group.next;
       const count = next ? next.on.length + next.off.length : 0;
@@ -1218,7 +1551,7 @@
           ${open ? this._times(group.id, group.schedule, group.preview) : ""}
         </div>
         ${this._groupMore(group)}
-        <div class="list" data-key="list">${group.circuits.map((c) => this._circuit(group, c)).join("")}</div>
+        <div class="list" data-key="list">${group.circuits.map((c) => this._circuit(group, c)).join("")}${this._addLamps(group, "Lampen hinzufügen oder entfernen")}</div>
       </section>`;
     }
 
@@ -1419,7 +1752,7 @@
         <section class="part" data-key="lamps">
           <p class="tip">Lampen: ${names(zone.lamps)}</p>
           <p class="tip">${zone.motions.length > 1 ? "Sensoren" : "Sensor"}: ${names(zone.motions)}</p>
-          <p class="tip">Weitere Sensoren${zone.blocker ? "" : " oder eine Sperre"} ergänzt du unter Geräte &amp; Dienste über das Zahnrad am Melder.</p>
+          ${this._admin ? `<button class="link" data-act="edit-zone" ${id}><ha-icon icon="mdi:pencil"></ha-icon>Sensoren, Lampen oder Sperre ändern</button>` : ""}
         </section>
       </div>`;
       return `<div class="row ${zone.lit ? "on" : moving ? "moving" : ""}" data-key="${esc(zone.id)}">
@@ -1443,8 +1776,7 @@
       const motion = this._data.motion;
       if (!motion.zones.length) {
         return `<section class="card" data-key="motion"><h2>Bewegungsmelder</h2>
-          <p class="empty" style="margin-top:8px">Noch kein Bewegungsmelder angelegt. So fügst du einen hinzu:</p>
-          <ol class="steps"><li>Einstellungen, Geräte &amp; Dienste</li><li>„Beleuchtung Zeitsteuerung“ öffnen</li><li>„Bewegungsmelder hinzufügen“ antippen</li></ol></section>`;
+          <p class="empty" style="margin-top:8px">Noch kein Bewegungsmelder angelegt.</p>${this._addZone()}</section>`;
       }
       const off = motion.mode === "off";
       const open = this._open.has("motion");
@@ -1471,7 +1803,7 @@
           ${open ? this._starts("motion", motion.starts, motion.windows) : ""}
         </div>
         ${this._motionMore(motion)}
-        <div class="list" data-key="list">${motion.zones.map((z) => this._zoneRow(z)).join("")}</div>
+        <div class="list" data-key="list">${motion.zones.map((z) => this._zoneRow(z)).join("")}${this._addZone()}</div>
       </section>`;
     }
 
@@ -1479,7 +1811,11 @@
       if (!this._hass) return;
       this.toggleAttribute("dark", !!this._hass.themes?.darkMode);
       const wanted = AREAS[this._config.bereich || "alle"].show;
-      const groups = (this._data?.groups || []).filter((g) => wanted.includes(g.id));
+      // Leere Bereiche nur dort zeigen, wo man sie gezielt füllen kann
+      const fill = this._admin && (this.panel || wanted.length === 1);
+      const groups = (this._data?.groups || []).filter(
+        (g) => wanted.includes(g.id) && (g.circuits.length || fill)
+      );
       const motion = !!this._data && wanted.includes("motion");
       const error = this._error ? `<p class="error" role="alert">${esc(this._error)}</p>` : "";
       let html;
@@ -1489,7 +1825,7 @@
           error ||
           `<p class="empty">${
             this._data
-              ? "Diesem Bereich sind noch keine Lichtkreise zugeordnet. Du ergänzt sie unter Einstellungen, Geräte & Dienste, Beleuchtung Zeitsteuerung über das Zahnrad."
+              ? "Noch keine Lampen ausgewählt. Ein Administrator kann sie in der Seitenleiste unter Beleuchtung Zeitsteuerung hinzufügen."
               : "Wird geladen …"
           }</p>`
         }</section>`;
@@ -1537,6 +1873,7 @@
         <main><aussenbeleuchtung-card></aussenbeleuchtung-card></main>`;
       this._menu = this.shadowRoot.querySelector("ha-menu-button");
       this._card = this.shadowRoot.querySelector("aussenbeleuchtung-card");
+      this._card.panel = true;
     }
     set hass(hass) {
       this._menu.hass = hass;

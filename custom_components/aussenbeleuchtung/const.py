@@ -9,7 +9,7 @@ import voluptuous as vol
 
 DOMAIN: Final = "aussenbeleuchtung"
 SIGNAL_UPDATE: Final = f"{DOMAIN}_update"
-VERSION: Final = "1.10.0"
+VERSION: Final = "1.11.0"
 
 # Sichtbarer Name. Die Kennung DOMAIN bleibt, an ihr hängen Einstellungen,
 # Entitäten und Dashboard-Karten.
@@ -35,6 +35,25 @@ CONF_LUX: Final = "lux"
 CONF_BATTERY: Final = "battery"
 CONF_SENSITIVITY: Final = "sensitivity"
 CONF_BLOCKER: Final = "blocker"
+# Erlaubte Entitätsarten je Auswahlfeld
+DOMAINS: Final = {
+    CONF_LAMPS: ["light", "switch", "input_boolean", "group"],
+    CONF_MOTION: ["binary_sensor", "input_boolean"],
+    CONF_EXTRA_MOTION: ["binary_sensor", "input_boolean"],
+    CONF_SOC_ENTITY: ["sensor", "input_number"],
+    CONF_LUX: ["sensor", "input_number"],
+    CONF_BATTERY: ["sensor", "binary_sensor", "input_number"],
+    CONF_SENSITIVITY: ["select", "number", "input_select", "input_number", "sensor"],
+    CONF_BLOCKER: [
+        "input_boolean",
+        "binary_sensor",
+        "switch",
+        "schedule",
+        "calendar",
+        "media_player",
+        "person",
+    ],
+}
 DAY_SLOTS: Final = ("early", "noon", "evening", "night")
 
 # Betriebsart eines Bereichs

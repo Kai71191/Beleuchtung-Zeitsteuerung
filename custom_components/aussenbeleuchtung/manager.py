@@ -728,7 +728,7 @@ class LightingManager:
         )
         sunrise, sunset = self._sun("sunrise", today), self._sun("sunset", today)
         groups = []
-        for group in self.active_groups:
+        for group in GROUPS:
             config = self.groups[group]
             circuits = []
             for eid in self.members[group]:
