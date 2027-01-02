@@ -194,7 +194,11 @@ class MotionController:
             hold["zones"] = [
                 zid
                 for zid in hold["zones"]
-                if zid in self.zones and eid in self.zones[zid].lamps
+                if zid in self.zones
+                and (
+                    eid in self.zones[zid].lamps
+                    or eid in self.lamps_of(self.zones[zid])
+                )
             ]
             for zid in hold["zones"]:
                 self.zones[zid].active = True
@@ -269,10 +273,19 @@ class MotionController:
             return True
         return lux is None or lux < zone.settings["lux_max"]
 
+    def lamps_of(self, zone: Zone) -> list[str]:
+        """Einzelne Lampen des Melders, Gruppen aufgelöst."""
+        lamps = [lamp for eid in zone.lamps for lamp in self.manager.expand(eid)]
+        return list(dict.fromkeys(lamps))
+
+    def holds(self, eid: str) -> bool:
+        """Ob ein Melder die Lampe oder einen Teil der Gruppe gerade hält."""
+        return any(lamp in self.held for lamp in (eid, *self.manager.expand(eid)))
+
     def is_permanent(self, eid: str) -> bool:
         """Ob für die Lampe Dauerlicht gilt."""
         return any(
-            zone.settings["permanent"] and eid in zone.lamps
+            zone.settings["permanent"] and eid in self.lamps_of(zone)
             for zone in self.zones.values()
         )
 
@@ -362,8 +375,8 @@ class MotionController:
             return []
         new_slot, zone.slot, zone.active = zone.slot != slot, slot, True
         self._arm(zone, slot)
-        jobs = []
-        for eid in zone.lamps:
+        todo = []
+        for eid in self.lamps_of(zone):
             state = self.hass.states.get(eid)
             if state is None or state.state == STATE_UNAVAILABLE:
                 continue
@@ -372,18 +385,18 @@ class MotionController:
                 continue
             hold = self.held.get(eid)
             if not self.manager.is_lit(eid):
-                self._hold(eid, zone, None)
+                self._hold(eid, zone, self._before(eid, state))
             elif hold:
                 known = zone.id in hold["zones"]
                 self._hold(eid, zone, hold["prev"])
                 if known and not new_slot:
                     continue
             elif zone.settings["adjust"]:
-                self._hold(eid, zone, capture(state))
+                self._hold(eid, zone, self._before(eid, state))
             else:
                 continue
-            jobs.append(self._light_up(eid, zone))
-        return jobs
+            todo.append(eid)
+        return self._light_jobs(zone, todo)
 
     def _set_permanent(self, zone: Zone, on: bool) -> list[Any]:
         """Dauerlicht mit dem Licht der aktuellen Tageszeit ein- oder ausschalten."""
@@ -410,18 +423,18 @@ class MotionController:
         self._arm_permanent(zone)
         self._cancel(zone)
         zone.slot, zone.active = self.slot_of(zone), True
-        jobs = []
-        for eid in zone.lamps:
+        todo = []
+        for eid in self.lamps_of(zone):
             state = self.hass.states.get(eid)
             if state is None or state.state == STATE_UNAVAILABLE:
                 continue
-            if not self.manager.is_lit(eid):
-                self._hold(eid, zone, None)
+            hold = self.held.get(eid)
+            if hold and self.manager.is_lit(eid):
+                self._hold(eid, zone, hold["prev"])
             else:
-                hold = self.held.get(eid)
-                self._hold(eid, zone, hold["prev"] if hold else capture(state))
-            jobs.append(self._light_up(eid, zone))
-        return jobs
+                self._hold(eid, zone, self._before(eid, state))
+            todo.append(eid)
+        return self._light_jobs(zone, todo)
 
     def _permanent_until(self, zone: Zone) -> datetime | None:
         """Wann das Dauerlicht von selbst endet."""
@@ -469,7 +482,7 @@ class MotionController:
         """Leuchtdauer vorbei: Lampen zurückgeben."""
         self._cancel(zone)
         zone.active, zone.slot = False, None
-        jobs = []
+        jobs, off = [], []
         for eid, hold in list(self.held.items()):
             if zone.id not in hold["zones"]:
                 continue
@@ -477,8 +490,44 @@ class MotionController:
             zone.lit_until = dt_util.utcnow()
             if not hold["zones"]:
                 del self.held[eid]
-                jobs.append(self._give_back(eid, hold["prev"]))
-        return jobs
+                prev = hold["prev"]
+                if prev is None and not self.manager.off_by_hand(eid):
+                    # Was der Zeitplan an haben will, schaltet kein Melder aus.
+                    prev = self.manager.scheduled(eid)
+                if prev is None:
+                    off.append(eid)
+                else:
+                    jobs.append(self._give_back(eid, prev))
+        return jobs + [self._give_back(e, None) for e in self._bundle(zone, off)]
+
+    def _before(self, eid: str, state: State) -> dict[str, Any] | None:
+        """Wohin die Lampe nach der Bewegung zurückkehrt. None heißt aus."""
+        scheduled = self.manager.scheduled(eid)
+        if self.manager.is_lit(eid):
+            # Mitten im Dimmen wäre die momentane Helligkeit falsch.
+            if scheduled and self.manager.is_changing(eid):
+                return scheduled
+            return capture(state)
+        if scheduled is not None and not self.manager.off_by_hand(eid):
+            return scheduled
+        return None
+
+    def _bundle(self, zone: Zone, lamps: list[str]) -> list[str]:
+        """Ganze Gruppen mit einem Befehl schalten, sonst einzelne Lampen."""
+        rest, targets = set(lamps), []
+        for eid in zone.lamps:
+            members = self.manager.expand(eid)
+            if len(members) > 1 and rest.issuperset(members):
+                targets.append(eid)
+                rest.difference_update(members)
+        return targets + [lamp for lamp in lamps if lamp in rest]
+
+    def _light_jobs(
+        self, zone: Zone, lamps: list[str], *, soft: bool = True
+    ) -> list[Any]:
+        return [
+            self._light_up(eid, zone, soft=soft) for eid in self._bundle(zone, lamps)
+        ]
 
     @staticmethod
     def _cancel(zone: Zone) -> None:
@@ -521,29 +570,47 @@ class MotionController:
         """Jemand anderes bestimmt jetzt über die Lampe."""
         self.held.pop(eid, None)
 
-    def schedule_on(self, eid: str, light: dict[str, Any]) -> bool:
-        """Zeitplan will einschalten. True: später, nach der Bewegung."""
-        hold = self.held.get(eid)
-        if hold and any(
-            self.zones[z].settings["adjust"] or self.zones[z].settings["permanent"]
-            for z in hold["zones"]
-        ):
-            hold["prev"] = light
-            return True
-        self.release(eid)
-        return False
+    def schedule_on(self, eid: str, light: dict[str, Any]) -> list[str]:
+        """Zeitplan schaltet einen Kreis ein. Liefert, was jetzt zu schalten ist.
 
-    async def schedule_off(self, eid: str) -> bool:
-        """Zeitplan will ausschalten. True: Bewegung hält das Licht noch an."""
-        if hold := self.held.get(eid):
-            hold["prev"] = None
-            return True
-        for zone in self.zones.values():
-            if zone.active and eid in zone.lamps:
-                self._hold(eid, zone, None)
-                await self._light_up(eid, zone)
-                return True
-        return False
+        Lampen mit Dauerlicht oder angepasstem Licht folgen nach der Bewegung.
+        """
+        lamps = self.manager.expand(eid)
+        waiting = set()
+        for lamp in {eid, *lamps}:
+            zones = [
+                self.zones[z]
+                for z in self.held.get(lamp, {}).get("zones", [])
+                if z in self.zones
+            ]
+            if any(z.settings["adjust"] or z.settings["permanent"] for z in zones):
+                self.held[lamp]["prev"] = self.manager.light_data(lamp, light)
+                waiting.add(lamp)
+            else:
+                self.release(lamp)
+        if eid in waiting or waiting.issuperset(lamps):
+            return []
+        return [lamp for lamp in lamps if lamp not in waiting] if waiting else [eid]
+
+    async def schedule_off(self, eid: str) -> list[str]:
+        """Zeitplan schaltet einen Kreis aus. Liefert, was jetzt zu schalten ist.
+
+        Wo noch Bewegung ist, bleibt das Licht an und gehört dann dem Melder.
+        """
+        lamps = self.manager.expand(eid)
+        kept = set()
+        for lamp in lamps:
+            if hold := self.held.get(lamp):
+                hold["prev"] = None
+                kept.add(lamp)
+                continue
+            for zone in self.zones.values():
+                if zone.active and lamp in self.lamps_of(zone):
+                    self._hold(lamp, zone, None)
+                    await self._light_up(lamp, zone)
+                    kept.add(lamp)
+                    break
+        return [lamp for lamp in lamps if lamp not in kept] if kept else [eid]
 
     # ---------------------------------------------------------- Einstellungen
 
@@ -576,13 +643,14 @@ class MotionController:
                     jobs += self._end(zone)
             elif zone.active and relight:
                 # Leuchtet es gerade, ist die neue Einstellung sofort zu sehen.
-                jobs += [
-                    self._light_up(eid, zone, soft=False)
+                lit = [
+                    eid
                     for eid, hold in self.held.items()
                     if zone.id in hold["zones"]
                     and (state := self.hass.states.get(eid))
                     and state.state == STATE_ON
                 ]
+                jobs += self._light_jobs(zone, lit, soft=False)
             elif not zone.active and self._started and self._moving(zone):
                 jobs += self._begin(zone)
         await self._run(jobs)

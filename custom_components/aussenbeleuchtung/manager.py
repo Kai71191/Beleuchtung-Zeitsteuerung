@@ -35,6 +35,7 @@ from homeassistant.components.light import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     ATTR_ENTITY_ID,
+    ATTR_GROUP_ENTITIES,
     ATTR_SUPPORTED_FEATURES,
     EVENT_CORE_CONFIG_UPDATE,
     SERVICE_TURN_OFF,
@@ -42,7 +43,7 @@ from homeassistant.const import (
     STATE_ON,
     STATE_UNAVAILABLE,
 )
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, callback, split_entity_id
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import (
@@ -59,8 +60,10 @@ from homeassistant.util import dt as dt_util
 from .const import (
     CIRCUIT_OFF,
     CIRCUIT_OWN,
+    CONF_LAMPS,
     CONF_SOC_ENTITY,
     DOMAIN,
+    DOMAINS,
     GROUP_NAMES,
     GROUPS,
     MODE_AUTO,
@@ -126,6 +129,9 @@ class LightingManager:
         # Von uns ausgeschaltet: wann und mit welcher Helligkeit davor
         self._off_sent: dict[str, tuple[datetime, int | None]] = {}
         self._checks: dict[str, Callable[[], None]] = {}
+        # Kreise, die der Zeitplan gerade an haben will, und wann er sie schaltete
+        self._wanted: set[str] = set()
+        self._on_sent: dict[str, datetime] = {}
         self._sun_cache: dict[tuple[str, date], datetime | None] = {}
         self.motion = MotionController(self)
         self._listeners: set[Callable[[], None]] = set()
@@ -207,9 +213,9 @@ class LightingManager:
         # Offene Prüfungen vorziehen, sonst bliebe eine Lampe bei 1 % hängen
         for eid in list(self._checks):
             self._stop_check(eid)
-            if self.is_leftover(eid):
+            if any(self.is_leftover(lamp) for lamp in self.expand(eid)):
                 try:
-                    await self._service(eid, False, {})
+                    await self._finish_off(eid)
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.warning("%s nicht ausgeschaltet: %s", eid, err)
         # Einen laufenden Schaltvorgang noch zu Ende führen
@@ -261,8 +267,9 @@ class LightingManager:
 
     async def _on_started(self, _hass: HomeAssistant) -> None:
         self._started = True
-        await self.motion.async_start()
+        # Erst der Zeitplan, damit die Melder wissen, welche Lampen ihm gehören
         await self.async_evaluate()
+        await self.motion.async_start()
 
     @callback
     def _refresh(self, _event: Event | datetime | None = None) -> None:
@@ -433,7 +440,10 @@ class LightingManager:
                         t for w in windows for t in (w.start, w.end) if t > now
                     ]
                     if want:
+                        self._wanted.add(eid)
                         self._force_off.discard(eid)
+                    else:
+                        self._wanted.discard(eid)
                     if self._applied.get(eid) == want and eid not in self._force_off:
                         self._pending.discard(eid)
                     elif (
@@ -458,24 +468,88 @@ class LightingManager:
             self._mark_pending(eid, "nicht erreichbar")
             return
         forced = eid in self._force_off
-        light = self.light_data(eid) if turn_on else {}
+        light = self.circuits[eid]["light"]
+        fade = None if forced else self.groups[self.group_of(eid)]["fade"]
         try:
             if turn_on:
-                waits = self.motion.schedule_on(eid, light)
+                self._on_sent[eid] = dt_util.utcnow()
+                targets = self.motion.schedule_on(eid, light)
             elif forced:
-                self.motion.release(eid)
-                waits = False
+                self._release(eid)
+                targets = [eid]
             else:
-                waits = await self.motion.schedule_off(eid)
-            if not waits:
-                fade = None if forced else self.groups[self.group_of(eid)]["fade"]
-                await self.call(eid, turn_on, light, fade)
+                targets = await self.motion.schedule_off(eid)
+            await asyncio.gather(
+                *(
+                    self.call(
+                        target,
+                        turn_on,
+                        self.light_data(target, light) if turn_on else {},
+                        fade,
+                    )
+                    for target in targets
+                )
+            )
         except Exception as err:  # noqa: BLE001 - ein Kreis darf andere nicht stoppen
             self._mark_pending(eid, str(err) or type(err).__name__)
             return
         self._applied[eid] = turn_on
         self._pending.discard(eid)
         self._force_off.discard(eid)
+
+    def expand(self, eid: str, seen: frozenset[str] = frozenset()) -> list[str]:
+        """Einzelne Lampen einer Gruppe, sonst die Entität selbst.
+
+        Home Assistant-, Hue- und viele andere Gruppen nennen ihre Mitglieder.
+        """
+        state = self.hass.states.get(eid)
+        if state is None or eid in seen:
+            return [eid]
+        found = state.attributes.get(ATTR_GROUP_ENTITIES) or state.attributes.get(
+            ATTR_ENTITY_ID
+        )
+        if not isinstance(found, (list, tuple, set)):
+            return [eid]
+        members = [m for m in sorted(found) if m != eid and self.hass.states.get(m)]
+        if not members or any(
+            split_entity_id(m)[0] not in DOMAINS[CONF_LAMPS] for m in members
+        ):
+            return [eid]
+        leaves = [leaf for m in members for leaf in self.expand(m, seen | {eid})]
+        return list(dict.fromkeys(leaves))
+
+    def _circuits_with(self, lamp: str) -> list[str]:
+        """Kreise, zu denen die Lampe direkt oder über eine Gruppe gehört."""
+        return [
+            eid for eid in self.entity_ids if eid == lamp or lamp in self.expand(eid)
+        ]
+
+    def scheduled(self, lamp: str) -> dict[str, Any] | None:
+        """Licht laut Zeitplan oder None, wenn er die Lampe nicht an haben will."""
+        for eid in self._circuits_with(lamp):
+            if eid in self._wanted:
+                return self.light_data(lamp, self.circuits[eid]["light"])
+        return None
+
+    def off_by_hand(self, lamp: str) -> bool:
+        """Ob jemand die Lampe ausgeschaltet hat, nachdem der Zeitplan sie anschaltete."""
+        state = self.hass.states.get(lamp)
+        sent = [
+            when
+            for eid in self._circuits_with(lamp)
+            if eid in self._wanted and (when := self._on_sent.get(eid))
+        ]
+        return not sent or state is None or state.last_changed > max(sent)
+
+    def is_changing(self, lamp: str) -> bool:
+        """Ob die Lampe gerade weich gedimmt wird."""
+        return lamp in self._checks or any(
+            eid in self._checks for eid in self._circuits_with(lamp)
+        )
+
+    def _release(self, eid: str) -> None:
+        for lamp in {eid, *self.expand(eid)}:
+            self.motion.release(lamp)
 
     async def call(
         self,
@@ -494,10 +568,14 @@ class LightingManager:
             state = self.hass.states.get(eid)
             glowing = state is not None and state.state == STATE_ON
             self._stop_check(eid)
-            self._off_sent.pop(eid, None)
+            now = dt_util.utcnow()
+            for lamp in self.expand(eid):
+                self._off_sent.pop(lamp, None)
+                if not turn_on:
+                    single = self.hass.states.get(lamp)
+                    level = single.attributes.get(ATTR_BRIGHTNESS) if single else None
+                    self._off_sent[lamp] = (now, level)
             if not turn_on:
-                before = state.attributes.get(ATTR_BRIGHTNESS) if state else None
-                self._off_sent[eid] = (dt_util.utcnow(), before)
                 await self._service(
                     eid, False, {ATTR_TRANSITION: seconds} if seconds else {}
                 )
@@ -537,17 +615,26 @@ class LightingManager:
     async def _check_off(self, eid: str, attempt: int) -> None:
         """Ist die Lampe noch an, ohne Übergang ausschalten."""
         async with self._lamp_locks.setdefault(eid, asyncio.Lock()):
-            # Inzwischen neu geschaltet oder von jemand anderem eingeschaltet
-            if eid in self._checks or not self.is_leftover(eid):
+            # Inzwischen neu geschaltet
+            if eid in self._checks:
                 return
             try:
-                await self._service(eid, False, {})
+                if not await self._finish_off(eid):
+                    return
             except Exception as err:  # noqa: BLE001 - nächster Versuch folgt
                 _LOGGER.debug("%s: Ausschalten wiederholen: %s", eid, err)
             if attempt + 1 < len(CHECK_DELAYS):
                 self._plan_check(eid, attempt + 1, 0, self._check_off)
             else:
                 _LOGGER.warning("%s reagiert nicht auf Ausschalten", eid)
+
+    async def _finish_off(self, eid: str) -> bool:
+        """Hängen gebliebene Lampen ohne Übergang ausschalten. False: alles aus."""
+        lamps = self.expand(eid)
+        left = [lamp for lamp in lamps if self.is_leftover(lamp)]
+        for target in [eid] if len(left) == len(lamps) else left:
+            await self._service(target, False, {})
+        return bool(left)
 
     async def _check_on(self, level: dict[str, Any], eid: str, _attempt: int) -> None:
         """Ist die Lampe beim weichen Einschalten fast dunkel hängen geblieben?"""
@@ -590,8 +677,11 @@ class LightingManager:
             return fade["on"] if light.keys() & _BRIGHTNESS_KEYS else 0
         # Viele Lampen merken sich nach weichem Ausgehen die letzte, sehr geringe
         # Helligkeit. Kreise mit "Wie zuletzt" gingen danach fast dunkel an.
-        circuit = self.circuits.get(eid) if eid in self.entity_ids else None
-        if circuit and circuit["light"]["brightness"] is None:
+        if any(
+            self.circuits[circuit]["light"]["brightness"] is None
+            for lamp in self.expand(eid)
+            for circuit in self._circuits_with(lamp)
+        ):
             return 0
         return fade["off"]
 
@@ -610,16 +700,16 @@ class LightingManager:
         return before is None or now is None or now <= before
 
     def is_lit(self, eid: str) -> bool:
-        """Ob die Lampe leuchtet und auch leuchten soll."""
-        state = self.hass.states.get(eid)
-        return (
-            state is not None
+        """Ob die Lampe (bei Gruppen jede) leuchtet und auch leuchten soll."""
+        return all(
+            (state := self.hass.states.get(lamp)) is not None
             and state.state == STATE_ON
-            and not self.is_leftover(eid)
+            and not self.is_leftover(lamp)
+            for lamp in self.expand(eid)
         )
 
     async def _by_hand(self, eid: str, turn_on: bool) -> None:
-        self.motion.release(eid)
+        self._release(eid)
         await self.call(eid, turn_on, self.light_data(eid) if turn_on else {})
 
     def light_data(
@@ -739,7 +829,7 @@ class LightingManager:
             "light" in changes
             and state
             and state.state == STATE_ON
-            and eid not in self.motion.held
+            and not self.motion.holds(eid)
         ):
             if light := self.light_data(eid):
                 try:
@@ -834,8 +924,10 @@ class LightingManager:
                             for w in windows
                         ),
                         "pending": eid in self._pending,
-                        "by_motion": eid in self.motion.held,
-                        "permanent": self.motion.is_permanent(eid),
+                        "by_motion": self.motion.holds(eid),
+                        "permanent": any(
+                            self.motion.is_permanent(lamp) for lamp in self.expand(eid)
+                        ),
                         "next": {"at": change[0].isoformat(), "on": change[1]}
                         if change
                         else None,

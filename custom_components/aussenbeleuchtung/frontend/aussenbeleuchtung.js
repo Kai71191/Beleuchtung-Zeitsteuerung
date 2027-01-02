@@ -346,6 +346,13 @@ await Promise.race([
     dialog .opt small.set { color:var(--primary-text-color); font-size:14px; }
     dialog .opt small.need { color:var(--error-color,#db4437); font-size:14px; }
     dialog .opt[aria-checked=true] .mark { color:var(--accent); }
+    dialog .adopt { margin:4px 16px 8px; width:calc(100% - 32px); min-height:56px; padding:8px 14px; display:flex; align-items:center;
+      gap:12px; border-radius:12px; background:var(--soft); }
+    dialog .adopt ha-icon { flex:none; color:var(--lit); }
+    dialog .adopt span { flex:1; min-width:0; }
+    dialog .adopt b { display:block; font-size:15px; font-weight:500; }
+    dialog .adopt small { display:block; font-size:13px; line-height:1.4; color:var(--muted); overflow-wrap:anywhere; }
+    dialog .adopt em { flex:none; font-style:normal; font-weight:600; font-size:14px; color:var(--accent); }
     dialog .opt:disabled { opacity:.45; cursor:default; }
     dialog .opt:focus-visible { outline-offset:-3px; }
     dialog .error { margin:8px 16px 0; }
@@ -477,6 +484,37 @@ await Promise.race([
       const item = entities[eid];
       return areas[item?.area_id || devices[item?.device_id]?.area_id]?.name || "";
     }
+    /* Lampen im Bereich des Melders, oder mit dem Bereich im Namen */
+    _nearby() {
+      const motion = this.state.form?.motion;
+      const area = motion && this._place(motion);
+      if (!area) return { area: "", lamps: [] };
+      const word = area.toLowerCase();
+      const lamps = Object.entries(this.hass.states)
+        .filter(([eid, state]) => {
+          const domain = eid.split(".")[0];
+          const item = this.hass.entities?.[eid];
+          if (!LAMPS.includes(domain) || item?.hidden || item?.platform === DOMAIN || item?.entity_category) return false;
+          const name = `${state.attributes.friendly_name || ""} ${eid}`.toLowerCase();
+          // Schalter nur, wenn sie nach Licht klingen: Im Garten hängt auch die Pumpe.
+          if (domain !== "light" && !/licht|lampe|leucht|light|lamp/.test(name)) return false;
+          const place = this._place(eid);
+          return place ? place === area : word.length > 2 && name.includes(word);
+        })
+        .map(([eid]) => eid)
+        .sort((a, b) => this.card._nameOf(a).localeCompare(this.card._nameOf(b), "de"));
+      return { area, lamps };
+    }
+    /* Ist eine Gruppe dabei, reicht sie statt ihrer einzelnen Lampen. */
+    _proposal(lamps) {
+      const inside = new Set(
+        lamps.flatMap((eid) => {
+          const { entity_id: a, group_entities: b } = this.hass.states[eid].attributes;
+          return [a, b].flat().filter((m) => m && m !== eid);
+        })
+      );
+      return lamps.filter((eid) => !inside.has(eid));
+    }
     _taken(eid) {
       if (this.state.kind !== "lamps") return "";
       const other = this.card._server.groups.find(
@@ -510,21 +548,30 @@ await Promise.race([
           if (!this.hass.states[eid]) rows.push({ eid, name: eid, place: "Nicht gefunden" });
         }
       }
-      const rank = (r) => (top.has(r.eid) ? 0 : field === "lamps" && !r.eid.startsWith("light.") ? 2 : 1);
+      const near = new Set(field === "lamps" && this.state.kind === "zone" ? this._nearby().lamps : []);
+      const rank = (r) =>
+        top.has(r.eid) ? 0 : near.has(r.eid) ? 1 : field === "lamps" && !r.eid.startsWith("light.") ? 3 : 2;
+      for (const r of rows) r.near = rank(r) === 1;
       return rows.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name, "de"));
     }
 
     _pickHtml(pick) {
       const rule = FIELDS[pick.field];
       const rows = this._candidates(pick);
-      const list = rows.slice(0, MAX_ROWS).map(({ eid, name, place, state }) => {
+      const area = rows.some((r) => r.near) ? this._nearby().area : "";
+      let part = "";
+      const list = rows.slice(0, MAX_ROWS).map(({ eid, name, place, state, near }) => {
+        // Zwischenüberschriften nur, wenn es Vorschläge gibt
+        const title = !area ? "" : near ? `Vorschläge aus ${area}` : pick.top.has(eid) ? "Ausgewählt" : "Weitere Lampen";
+        const head = title && title !== part ? `<h4 data-key="h-${title}">${esc(title)}</h4>` : "";
+        part = title;
         const on = pick.sel.includes(eid);
         const taken = this._taken(eid);
         const icon = state?.attributes.icon || { light: "mdi:lightbulb", switch: "mdi:toggle-switch-outline", binary_sensor: "mdi:motion-sensor", sensor: "mdi:eye" }[eid.split(".")[0]] || "mdi:shape-outline";
         const mark = rule.many
           ? on ? "mdi:checkbox-marked" : "mdi:checkbox-blank-outline"
           : on ? "mdi:radiobox-marked" : "mdi:radiobox-blank";
-        return `<button class="opt" data-key="${esc(eid)}" data-do="toggle" data-value="${esc(eid)}" role="${rule.many ? "checkbox" : "radio"}" aria-checked="${on}" ${taken ? "disabled" : ""}>
+        return `${head}<button class="opt" data-key="${esc(eid)}" data-do="toggle" data-value="${esc(eid)}" role="${rule.many ? "checkbox" : "radio"}" aria-checked="${on}" ${taken ? "disabled" : ""}>
           <ha-icon icon="${esc(icon)}"></ha-icon>
           <span><b>${esc(name)}</b><small>${esc([taken || place, eid].filter(Boolean).join(" · "))}</small></span>
           <ha-icon class="mark" icon="${mark}"></ha-icon></button>`;
@@ -536,6 +583,15 @@ await Promise.race([
         : "";
       return `<div class="search"><ha-icon icon="mdi:magnify"></ha-icon><input type="search" data-do="q" value="${esc(pick.q)}" placeholder="Name oder Raum suchen" aria-label="Suchen"></div>
         <div class="opts" data-key="opts-${pick.field}">${clear}${list.join("")}${none}${more}</div>`;
+    }
+    _adoptHtml() {
+      if (this.state.form.lamps.length) return "";
+      const { area, lamps } = this._nearby();
+      const proposal = this._proposal(lamps);
+      if (!proposal.length) return "";
+      const names = proposal.map((eid) => this.card._nameOf(eid)).join(", ");
+      return `<button class="adopt" data-key="adopt" data-do="adopt"><ha-icon icon="mdi:lightbulb-on-outline"></ha-icon>
+        <span><b>Vorschlag aus ${esc(area)}</b><small>${esc(names)}</small></span><em>Übernehmen</em></button>`;
     }
     _formHtml() {
       const { form } = this.state;
@@ -551,6 +607,7 @@ await Promise.race([
         ${row("motion")}
         <div class="field"><label>Name</label><input type="text" maxlength="60" data-do="name" value="${esc(form.name)}" placeholder="zum Beispiel Hof" aria-label="Name"></div>
         ${row("lamps")}
+        ${this._adoptHtml()}
         <h4>Optional</h4>
         ${row("lux", "Nötig für „Nur bei Dunkelheit“.")}${row("battery")}${row("sensitivity")}${row("motion_extra")}
         ${row("blocker", "Solange sie an ist, geht bei Bewegung kein Licht an.")}
@@ -596,6 +653,8 @@ await Promise.race([
       if (what === "back") return void this._back();
       if (what === "pick") {
         state.pick = this._picker(value, [state.form[value]].flat().filter(Boolean));
+      } else if (what === "adopt") {
+        state.form.lamps = this._proposal(this._nearby().lamps);
       } else if (what === "clear") {
         state.form[pick.field] = null;
         state.pick = null;

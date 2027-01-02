@@ -48,3 +48,12 @@ async def test_admin_only(env, hass_ws_client, hass_read_only_access_token):
     for c, k in (("set_lamps", dict(group="aussen", entity_ids=[])), ("save_zone", dict(name="x", motion="binary_sensor.b", lamps=[A[0]])), ("remove_zone", dict(zone="x")), ("suggest", dict(motion="binary_sensor.b"))):
         assert (await send(c, **k))["error"]["code"] == "unauthorized"
     assert env.m.members["aussen"] == A
+
+async def test_panel_stays_during_reload(env):
+    from homeassistant.components.frontend import DATA_PANELS
+    from homeassistant.config_entries import ConfigEntryDisabler
+    await env.start(); h, e = env.hass, env.entry; panel = h.data[DATA_PANELS]["aussenbeleuchtung"]
+    await h.config_entries.async_reload(e.entry_id); assert h.data[DATA_PANELS]["aussenbeleuchtung"] is panel
+    await h.config_entries.async_set_disabled_by(e.entry_id, ConfigEntryDisabler.USER); assert "aussenbeleuchtung" not in h.data[DATA_PANELS]
+    await h.config_entries.async_set_disabled_by(e.entry_id, None); await h.async_block_till_done(); assert "aussenbeleuchtung" in h.data[DATA_PANELS]
+    await h.config_entries.async_remove(e.entry_id); assert "aussenbeleuchtung" not in h.data[DATA_PANELS]

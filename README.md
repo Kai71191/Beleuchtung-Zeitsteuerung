@@ -89,7 +89,7 @@ Einstellbar je Bereich (Lampen Zeit, Saison, Bewegung) unter „Weitere Einstell
 
 ## Bewegungsmelder
 
-Hinzufügen: im Register „Bewegung“ ganz unten „Bewegungsmelder hinzufügen“. Zuerst den Bewegungssensor wählen, dann Name und Lampen. Lux, Batterie und Empfindlichkeit desselben Geräts werden automatisch eingetragen. Das geht auch unter Geräte & Dienste auf der Seite der Integration.
+Hinzufügen: im Register „Bewegung“ ganz unten „Bewegungsmelder hinzufügen“. Zuerst den Bewegungssensor wählen, dann Name und Lampen. Lux, Batterie und Empfindlichkeit desselben Geräts werden automatisch eingetragen. Ist der Sensor in Home Assistant einem Bereich zugeordnet, werden die Lampen dieses Bereichs vorgeschlagen. Das geht auch unter Geräte & Dienste auf der Seite der Integration.
 
 Eingestellt wird im Register „Bewegung“:
 
@@ -119,7 +119,8 @@ Weitere Sensoren und Sperre (beides optional, beim Melder unter „Sensoren, Lam
 
 Zusammen mit dem Zeitplan:
 
-- Schaltet der Zeitplan eine Lampe ein, bleibt sie nach der Bewegung an.
+- Solange der Zeitplan eine Lampe an haben will, schaltet kein Melder sie aus. Das gilt auch, wenn sie auf einer der beiden Seiten in einer Gruppe steckt (Home Assistant-Gruppen, Hue-Räume und andere, die ihre Mitglieder nennen).
+- Hast du sie in dieser Zeit selbst ausgeschaltet, geht sie nach einer Bewegung wieder aus.
 - Endet der Zeitplan während einer Bewegung, bleibt das Licht an, bis Leuchtdauer und Bewegung vorbei sind.
 - „Aus“ in der Ansicht schaltet sofort aus. Die nächste Bewegung schaltet wieder ein, solange der Melder aktiv ist.
 

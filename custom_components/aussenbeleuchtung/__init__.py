@@ -19,6 +19,7 @@ from .websocket import async_register_commands
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = [Platform.NUMBER, Platform.SELECT, Platform.SENSOR, Platform.SWITCH]
+PANEL_KEY = f"{DOMAIN}_panel"
 SCRIPT_URL = f"/{DOMAIN}_static/aussenbeleuchtung.js"
 
 
@@ -43,14 +44,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: LightingConfigEntry) -> 
     entry.runtime_data = manager
     entry.async_on_unload(entry.add_update_listener(_async_reload))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    await panel_custom.async_register_panel(
-        hass,
-        frontend_url_path=DOMAIN,
-        webcomponent_name="aussenbeleuchtung-panel",
-        sidebar_title=NAME,
-        sidebar_icon="mdi:outdoor-lamp",
-        module_url=f"{SCRIPT_URL}?v={VERSION}",
-    )
+    if not hass.data.get(PANEL_KEY):
+        hass.data[PANEL_KEY] = True
+        await panel_custom.async_register_panel(
+            hass,
+            frontend_url_path=DOMAIN,
+            webcomponent_name="aussenbeleuchtung-panel",
+            sidebar_title=NAME,
+            sidebar_icon="mdi:outdoor-lamp",
+            module_url=f"{SCRIPT_URL}?v={VERSION}",
+        )
     return True
 
 
@@ -59,15 +62,23 @@ async def _async_reload(hass: HomeAssistant, entry: LightingConfigEntry) -> None
     await hass.config_entries.async_reload(entry.entry_id)
 
 
+def _remove_panel(hass: HomeAssistant) -> None:
+    """Ansicht abmelden. Beim bloßen Neuladen bleibt sie offen stehen."""
+    if hass.data.pop(PANEL_KEY, None):
+        async_remove_panel(hass, DOMAIN)
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: LightingConfigEntry) -> bool:
     """Integration beenden."""
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
-    async_remove_panel(hass, DOMAIN)
+    if entry.disabled_by:
+        _remove_panel(hass)
     await entry.runtime_data.async_unload()
     return True
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: LightingConfigEntry) -> None:
-    """Gespeicherte Zeiten beim Löschen der Integration entfernen."""
+    """Ansicht und gespeicherte Zeiten beim Löschen der Integration entfernen."""
+    _remove_panel(hass)
     await Store(hass, 1, DOMAIN).async_remove()
